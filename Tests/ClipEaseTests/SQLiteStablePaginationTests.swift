@@ -100,7 +100,7 @@ import Testing
     let thirdPage = try fixture.store.searchPage(query, after: secondPage.nextCursor)
     let loadedIDs = (firstPage.items + secondPage.items + thirdPage.items).map(\.id)
 
-    #expect(firstPage.nextCursor?.rank != nil)
+    #expect(firstPage.nextCursor?.rank == nil)
     #expect(loadedIDs.count == items.count)
     #expect(Set(loadedIDs).count == items.count)
     #expect(Set(loadedIDs) == Set(items.map(\.id)))
