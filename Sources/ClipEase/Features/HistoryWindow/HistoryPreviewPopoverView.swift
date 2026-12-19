@@ -78,7 +78,29 @@ struct HistoryPreviewPopoverView: View {
         .transition(.opacity.combined(with: .scale(scale: 0.985)))
     }
 
+    @ViewBuilder
     private var previewSurface: some View {
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *),
+           appearanceSettings.usesLiquidGlass,
+           !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            ZStack {
+                Color.clear
+                    .glassEffect(.regular, in: .rect(cornerRadius: 8))
+                if appearanceSettings.materialTheme != .liquidGlass {
+                    appearanceSettings.materialTheme.gradient
+                        .opacity(appearanceSettings.windowEffectOpacity * 0.35)
+                }
+            }
+        } else {
+            compatibilityPreviewSurface
+        }
+#else
+        compatibilityPreviewSurface
+#endif
+    }
+
+    private var compatibilityPreviewSurface: some View {
         ZStack {
             Color(nsColor: .windowBackgroundColor)
             appearanceSettings.materialTheme.gradient

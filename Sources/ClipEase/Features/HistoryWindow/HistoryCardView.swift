@@ -2,7 +2,6 @@ import SwiftUI
 import AppKit
 
 struct HistoryCardView: View, Equatable {
-    @ObservedObject private var languageSettings = AppLanguageSettings.shared
     let item: HistoryPreviewItem
     let searchQuery: String
     let shortcutNumber: Int?
@@ -39,7 +38,6 @@ struct HistoryCardView: View, Equatable {
     }
 
     var body: some View {
-        let _ = languageSettings.preference
         VStack(spacing: 0) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -98,9 +96,6 @@ struct HistoryCardView: View, Equatable {
                     .opacity(isShortcutOverlayVisible ? 1 : 0)
             }
         }
-        .animation(.easeOut(duration: 0.10), value: isHovered)
-        .animation(.easeOut(duration: 0.06), value: isPressed)
-        .animation(.easeOut(duration: 0.22), value: isEnteringLatestItem)
         .accessibilityHidden(true)
         .overlay(
             CardDragSourceView(
@@ -146,9 +141,9 @@ struct HistoryCardView: View, Equatable {
 
     private var cardShadowColor: Color {
         switch visualState.cardStyle {
-        case .deepSpace, .obsidian: Color.black.opacity(0.42)
-        case .holographic, .prism, .aurora: .purple.opacity(0.38)
-        case .jelly, .sunset, .amber: .pink.opacity(0.30)
+        case .deepSpace, .obsidian: Color.black.opacity(visualState.isHovered ? 0.48 : 0.34)
+        case .holographic, .prism, .aurora: .purple.opacity(visualState.isHovered ? 0.44 : 0.28)
+        case .jelly, .sunset, .amber: .pink.opacity(visualState.isHovered ? 0.36 : 0.22)
         default: .clear
         }
     }
@@ -156,7 +151,7 @@ struct HistoryCardView: View, Equatable {
     private var cardShadowRadius: CGFloat {
         switch visualState.cardStyle {
         case .deepSpace, .obsidian, .holographic, .prism, .aurora, .jelly, .sunset, .amber:
-            visualState.isHovered ? 14 : 8
+            10
         default:
             0
         }
@@ -201,7 +196,7 @@ struct HistoryCardView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-        .background(Color.white)
+        .background(cardSemanticBodyBackground)
     }
 
     private var multiFileIconStack: some View {
@@ -270,7 +265,7 @@ struct HistoryCardView: View, Equatable {
                     text: item.preview,
                     searchQuery: searchQuery,
                     contentDigest: item.highlightContentDigest,
-                    baseColor: Color(red: 0.12, green: 0.14, blue: 0.17)
+                    baseColor: Color.primary.opacity(0.92)
                 )
                     .font(cardFont(size: 16))
                     .lineLimit(textPreviewLineLimit)
@@ -283,17 +278,36 @@ struct HistoryCardView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .mask(alignment: .bottom) {
-            VStack(spacing: 0) {
-                Color.black
-                LinearGradient(
-                    colors: [.black, .black.opacity(0.34)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 34)
-            }
+        .overlay(alignment: .bottom) {
+            LinearGradient(
+                colors: [
+                    cardSemanticFadeColor.opacity(0),
+                    cardSemanticFadeColor.opacity(0.55)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 28)
+            .allowsHitTesting(false)
         }
+    }
+
+    private var cardSemanticBodyBackground: Color {
+        visualState.environment.isDarkMode
+            ? Color(nsColor: .controlBackgroundColor).opacity(0.32)
+            : Color.white.opacity(0.68)
+    }
+
+    private var cardSemanticFooterBackground: Color {
+        visualState.environment.isDarkMode
+            ? Color(nsColor: .controlBackgroundColor).opacity(0.52)
+            : Color.white.opacity(0.84)
+    }
+
+    private var cardSemanticFadeColor: Color {
+        visualState.environment.isDarkMode
+            ? Color(nsColor: .controlBackgroundColor)
+            : Color.white
     }
 
     private var textPreviewLineLimit: Int {
@@ -302,14 +316,7 @@ struct HistoryCardView: View, Equatable {
 
     private var linkPreview: some View {
         ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.98, green: 0.99, blue: 1.0),
-                    Color(red: 0.94, green: 0.96, blue: 0.99)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+            cardSemanticBodyBackground
 
             if item.imageFileName != nil {
                 AsyncCardImageView(
@@ -356,7 +363,7 @@ struct HistoryCardView: View, Equatable {
         VStack(spacing: 2) {
             Text(linkFooterTitle)
                 .font(cardFont(size: 13))
-                .foregroundStyle(Color(red: 0.16, green: 0.17, blue: 0.19))
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity)
@@ -371,7 +378,7 @@ struct HistoryCardView: View, Equatable {
         .multilineTextAlignment(.center)
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
-        .background(Color.white)
+        .background(cardSemanticFooterBackground)
     }
 
     private func rgbText(from components: ClipEaseColorComponents) -> String {
@@ -394,7 +401,7 @@ struct HistoryCardView: View, Equatable {
                 .lineLimit(1)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
-                .background(Color.white)
+                .background(cardSemanticFooterBackground)
         }
     }
 
@@ -410,7 +417,7 @@ struct HistoryCardView: View, Equatable {
                 .frame(maxWidth: .infinity, minHeight: 36)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
-                .background(Color.white)
+                .background(cardSemanticFooterBackground)
         } else {
             Text(fileFooterText)
                 .font(cardFont(size: 13))
@@ -421,7 +428,7 @@ struct HistoryCardView: View, Equatable {
                 .frame(maxWidth: .infinity, minHeight: 36)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
-                .background(Color.white)
+                .background(cardSemanticFooterBackground)
         }
     }
 
@@ -687,37 +694,57 @@ private struct RichTextCardPreview: View {
     @State private var loadTask: Task<Void, Never>?
 
     var body: some View {
-        Text(attributedText ?? fallbackAttributedText)
-            .font(font)
-            .lineLimit(9)
-            .truncationMode(.tail)
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 2)
-            .task(id: renderKey) {
-                await loadIfNeeded()
+        Group {
+            if let attributedText,
+               searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(attributedText)
+                    .font(font)
+                    .lineLimit(9)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 2)
+            } else {
+                HistoryCardHighlightedText(
+                    itemID: RichTextCardPreviewCache.stableFallbackID(for: fileName),
+                    text: fallbackText,
+                    searchQuery: searchQuery,
+                    contentDigest: Data(fileName.utf8),
+                    baseColor: Color(red: 0.12, green: 0.14, blue: 0.17)
+                )
+                .font(font)
+                .lineLimit(9)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 2)
             }
-            .onDisappear {
-                loadTask?.cancel()
-                loadTask = nil
-            }
-    }
-
-    private var fallbackAttributedText: AttributedString {
-        RichTextCardPreviewCache.swiftUIAttributedString(
-            from: RichTextCardPreviewCache.fallbackAttributedString(fallbackText),
-            searchQuery: searchQuery
-        )
+        }
+        .task(id: renderKey) {
+            await loadIfNeeded()
+        }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
+        }
     }
 
     private var renderKey: String {
-        "\(fileName)|\(fallbackText.hashValue)|\(searchQuery)"
+        "\(fileName)|\(searchQuery.isEmpty ? "0" : "1")"
     }
 
     @MainActor
     private func loadIfNeeded() async {
+        guard searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            loadTask?.cancel()
+            loadTask = nil
+            return
+        }
+
         let key = renderKey
         guard representedKey != key else {
             return
@@ -726,27 +753,29 @@ private struct RichTextCardPreview: View {
         representedKey = key
         loadTask?.cancel()
 
-        if let cachedText = RichTextCardPreviewCache.shared.cachedAttributedString(fileName: fileName) {
-            attributedText = RichTextCardPreviewCache.swiftUIAttributedString(
-                from: cachedText,
-                searchQuery: searchQuery
-            )
+        if let cachedRendered = RichTextCardPreviewCache.shared.cachedRenderedText(fileName: fileName) {
+            attributedText = cachedRendered
             return
         }
 
-        attributedText = fallbackAttributedText
+        let targetFileName = fileName
+        let targetFallbackText = fallbackText
         loadTask = Task.detached(priority: .utility) {
-            let loadedText = HistoryCardAssetLoadGate.shared.load {
-                RichTextCardPreviewCache.loadAttributedString(
-                    fileName: fileName,
-                    fallbackText: fallbackText
-                )
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            guard !Task.isCancelled else {
+                return
             }
 
-            let renderedText = RichTextCardPreviewCache.swiftUIAttributedString(
-                from: loadedText,
-                searchQuery: searchQuery
-            )
+            let renderedText = HistoryCardAssetLoadGate.shared.load {
+                RichTextCardPreviewCache.loadRenderedAttributedString(
+                    fileName: targetFileName,
+                    fallbackText: targetFallbackText
+                )
+            }
+            guard !Task.isCancelled,
+                  let renderedText else {
+                return
+            }
 
             await MainActor.run {
                 guard representedKey == key,
@@ -754,7 +783,7 @@ private struct RichTextCardPreview: View {
                     return
                 }
 
-                RichTextCardPreviewCache.shared.store(loadedText, fileName: fileName)
+                RichTextCardPreviewCache.shared.storeRenderedText(renderedText, fileName: targetFileName)
                 attributedText = renderedText
             }
         }
@@ -765,69 +794,61 @@ private struct RichTextCardPreview: View {
 final class RichTextCardPreviewCache {
     static let shared = RichTextCardPreviewCache()
 
-    nonisolated private static let maxPreviewCharacters = 2_000
+    nonisolated private static let maxPreviewCharacters = 500
+    nonisolated private static let maxCardRTFFileBytes = 64 * 1024
 
-    private let cache = NSCache<NSString, NSAttributedString>()
+    private let renderedCache = NSCache<NSString, RenderedTextBox>()
 
-    private init() {
-        cache.countLimit = 64
+    private final class RenderedTextBox: NSObject {
+        let value: AttributedString
+        init(_ value: AttributedString) {
+            self.value = value
+        }
     }
 
-    func cachedAttributedString(fileName: String) -> NSAttributedString? {
+    private init() {
+        renderedCache.countLimit = 256
+    }
+
+    nonisolated static func stableFallbackID(for fileName: String) -> UUID {
+        let base = (fileName as NSString).deletingPathExtension
+        return UUID(uuidString: base) ?? UUID()
+    }
+
+    func cachedRenderedText(fileName: String) -> AttributedString? {
+        renderedCache.object(forKey: fileName as NSString)?.value
+    }
+
+    func storeRenderedText(_ attributedText: AttributedString, fileName: String) {
+        renderedCache.setObject(RenderedTextBox(attributedText), forKey: fileName as NSString)
+    }
+
+    nonisolated static func loadRenderedAttributedString(
+        fileName: String,
+        fallbackText: String
+    ) -> AttributedString? {
         guard let fileURL = try? ClipEaseStoragePaths.richTextFileURL(fileName: fileName) else {
             return nil
         }
 
-        let cacheKey = Self.cacheKey(fileName: fileName, fileURL: fileURL)
-        return cache.object(forKey: cacheKey as NSString)
-    }
-
-    func store(_ attributedText: NSAttributedString, fileName: String) {
-        guard let fileURL = try? ClipEaseStoragePaths.richTextFileURL(fileName: fileName) else {
-            return
-        }
-
-        let cacheKey = Self.cacheKey(fileName: fileName, fileURL: fileURL)
-        cache.setObject(attributedText, forKey: cacheKey as NSString)
-    }
-
-    nonisolated static func swiftUIAttributedString(
-        from attributedText: NSAttributedString,
-        searchQuery: String
-    ) -> AttributedString {
-        let highlightedText = highlighted(attributedText, searchQuery: searchQuery)
-        return (try? AttributedString(highlightedText, including: \.appKit)) ??
-            AttributedString(highlightedText.string)
-    }
-
-    nonisolated static func loadAttributedString(fileName: String, fallbackText: String) -> NSAttributedString {
-        guard let fileURL = try? ClipEaseStoragePaths.richTextFileURL(fileName: fileName) else {
-            return fallbackAttributedString(fallbackText)
+        if let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+           let fileSize = attributes[.size] as? Int,
+           fileSize > maxCardRTFFileBytes {
+            return nil
         }
 
         guard let data = try? Data(contentsOf: fileURL),
+              data.count <= maxCardRTFFileBytes,
               let attributedText = try? NSAttributedString(
                 data: data,
                 options: [.documentType: NSAttributedString.DocumentType.rtf],
                 documentAttributes: nil
               ) else {
-            return fallbackAttributedString(fallbackText)
+            return nil
         }
 
-        return previewTextPreservingRichAttributes(attributedText)
-    }
-
-    private static func cacheKey(fileName: String, fileURL: URL) -> String {
-        "\(fileName)|\(modificationStamp(for: fileURL))"
-    }
-
-    nonisolated private static func modificationStamp(for fileURL: URL) -> TimeInterval {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-              let modificationDate = attributes[.modificationDate] as? Date else {
-            return 0
-        }
-
-        return modificationDate.timeIntervalSince1970
+        let preview = previewTextPreservingRichAttributes(attributedText)
+        return (try? AttributedString(preview, including: \.appKit)) ?? AttributedString(preview.string)
     }
 
     nonisolated private static func previewTextPreservingRichAttributes(

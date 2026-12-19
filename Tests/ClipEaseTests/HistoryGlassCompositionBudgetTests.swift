@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import ClipEase
 
-@Test func nativeGlassCompositionCountsActualLiquidGlassSurfaces() {
+@Test func nativeGlassCompositionEnforcesNoCardGlassOnGlass() {
     let composition = HistoryGlassSceneComposition(
         environment: nativeGlassEnvironment(),
         renderedCardCount: 20,
@@ -11,13 +11,13 @@ import Testing
     )
 
     #expect(composition.panelNativeGlassSurfaceCount == 1)
-    #expect(composition.controlsNativeGlassSurfaceCount == 0)
-    #expect(composition.cardNativeGlassSurfaceCount == 20)
-    #expect(composition.nativeGlassSurfaceCount == 21)
+    #expect(composition.controlsNativeGlassSurfaceCount == 1)
+    #expect(composition.cardNativeGlassSurfaceCount == 0)
+    #expect(composition.nativeGlassSurfaceCount == 2)
     #expect(composition.isWithinBudget)
 }
 
-@Test func nativeGlassCompositionCountsOnlySelectedNonLiquidCard() {
+@Test func nativeGlassCompositionKeepsZeroCardSurfacesForNonLiquidStyle() {
     let composition = HistoryGlassSceneComposition(
         environment: nativeGlassEnvironment(),
         renderedCardCount: 20,
@@ -25,8 +25,9 @@ import Testing
         cardStyle: .regular
     )
 
-    #expect(composition.cardNativeGlassSurfaceCount == 1)
+    #expect(composition.cardNativeGlassSurfaceCount == 0)
     #expect(composition.nativeGlassSurfaceCount == 2)
+    #expect(composition.isWithinBudget)
 }
 
 @Test func compatibilityGlassCompositionCountsBackdropInsteadOfNativeSurfaces() {
@@ -41,6 +42,7 @@ import Testing
     #expect(composition.controlsBackdropCount == 0)
     #expect(composition.nativeGlassSurfaceCount == 0)
     #expect(composition.actualGlassSurfaceCount == 1)
+    #expect(composition.isWithinBudget)
 }
 
 private func nativeGlassEnvironment(supportsNativeGlass: Bool = true) -> HistoryGlassEnvironment {

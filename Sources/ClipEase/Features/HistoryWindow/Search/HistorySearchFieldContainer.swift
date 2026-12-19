@@ -99,17 +99,7 @@ extension HistoryWindowView {
                         .strokeBorder(
                             Color(red: 0.18, green: 0.55, blue: 1.0)
                                 .opacity(searchUIState.isFieldVisualVisible ? 0.86 : 0),
-                            lineWidth: searchUIState.isFieldVisualVisible ? 4 : 0
-                        )
-                        .shadow(
-                            color: Color(red: 0.18, green: 0.55, blue: 1.0)
-                                .opacity(searchUIState.isFieldVisualVisible ? 0.88 : 0),
-                            radius: searchUIState.isFieldVisualVisible ? 14 : 0
-                        )
-                        .shadow(
-                            color: Color(red: 0.38, green: 0.72, blue: 1.0)
-                                .opacity(searchUIState.isFieldVisualVisible ? 0.72 : 0),
-                            radius: searchUIState.isFieldVisualVisible ? 6 : 0
+                            lineWidth: searchUIState.isFieldVisualVisible ? 2 : 0
                         )
                 }
         }
@@ -138,9 +128,12 @@ extension HistoryWindowView {
         )
         .opacity(searchUIState.isFieldVisualVisible ? 1 : 0)
         .foregroundStyle(toolbarPrimaryForeground)
-        .scaleEffect(x: searchUIState.isFieldVisualVisible ? 1 : 0.01, y: searchUIState.isFieldVisualVisible ? 1 : 0.94, anchor: .center)
+        .scaleEffect(
+            x: (searchUIState.isFieldVisualVisible || glassEnvironment.reduceMotion) ? 1 : 0.92,
+            y: (searchUIState.isFieldVisualVisible || glassEnvironment.reduceMotion) ? 1 : 0.96,
+            anchor: .center
+        )
         .allowsHitTesting(searchUIState.isVisible)
-        .animation(.easeInOut(duration: 0.22), value: searchUIState.isFieldVisualVisible)
     }
 
     func searchTokenView(_ token: HistorySearchToken) -> some View {

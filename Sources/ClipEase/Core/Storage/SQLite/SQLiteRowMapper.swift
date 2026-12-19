@@ -107,17 +107,112 @@ enum SQLiteRowMapper {
     }
 
     static func requiresSubstringSearch(_ query: String) -> Bool {
-        query.unicodeScalars.contains { scalar in
-            switch scalar.value {
-            case 0x3400...0x4DBF,
-                 0x4E00...0x9FFF,
-                 0x3040...0x30FF,
-                 0xAC00...0xD7AF,
-                 0x20000...0x2FA1F:
-                true
-            default:
-                false
+        query.unicodeScalars.contains(where: isCJKScalar)
+    }
+
+    static func cjkSearchTokens(for normalizedSearchText: String) -> String {
+        var seen: Set<String> = []
+        var tokens: [String] = []
+        var segment: [Unicode.Scalar] = []
+
+        func flushSegment() {
+            guard !segment.isEmpty else {
+                return
             }
+            for scalar in segment {
+                let unigram = String(scalar)
+                if seen.insert(unigram).inserted {
+                    tokens.append(unigram)
+                }
+            }
+            if segment.count >= 2 {
+                for index in 0..<(segment.count - 1) {
+                    let bigram = String(segment[index]) + String(segment[index + 1])
+                    if seen.insert(bigram).inserted {
+                        tokens.append(bigram)
+                    }
+                }
+            }
+            segment.removeAll(keepingCapacity: true)
+        }
+
+        for scalar in normalizedSearchText.unicodeScalars {
+            if isCJKScalar(scalar) {
+                segment.append(scalar)
+            } else {
+                flushSegment()
+            }
+        }
+        flushSegment()
+
+        return tokens.joined(separator: " ")
+    }
+
+    private static let maxCJKFTS5QueryTerms = 32
+
+    static func escapedCJKFTS5Query(for substringTokens: [String]) -> String? {
+        var seen: Set<String> = []
+        var terms: [String] = []
+        var segment: [Unicode.Scalar] = []
+
+        func appendTerm(_ raw: String) {
+            guard terms.count < maxCJKFTS5QueryTerms else {
+                return
+            }
+            if seen.insert(raw).inserted {
+                terms.append("\"\(raw.replacingOccurrences(of: "\"", with: "\"\""))\"")
+            }
+        }
+
+        func flushSegment() {
+            guard !segment.isEmpty else {
+                return
+            }
+            if segment.count == 1 {
+                appendTerm(String(segment[0]))
+            } else {
+                for index in 0..<(segment.count - 1) {
+                    guard terms.count < maxCJKFTS5QueryTerms else {
+                        break
+                    }
+                    appendTerm(String(segment[index]) + String(segment[index + 1]))
+                }
+            }
+            segment.removeAll(keepingCapacity: true)
+        }
+
+        for token in substringTokens {
+            guard terms.count < maxCJKFTS5QueryTerms else {
+                break
+            }
+            for scalar in token.unicodeScalars {
+                if isCJKScalar(scalar) {
+                    segment.append(scalar)
+                } else {
+                    flushSegment()
+                }
+            }
+            flushSegment()
+        }
+
+        guard !terms.isEmpty else {
+            return nil
+        }
+        return terms.joined(separator: " ")
+    }
+
+    private static func isCJKScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x30A0, 0x30FB:
+            false
+        case 0x3400...0x4DBF,
+             0x4E00...0x9FFF,
+             0x3040...0x30FF,
+             0xAC00...0xD7AF,
+             0x20000...0x2FA1F:
+            true
+        default:
+            false
         }
     }
 

@@ -69,6 +69,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
     private let appearanceSettings: AppearanceSettings
     private var appearanceObservation: AnyCancellable?
     private var panel: HistoryPanel?
+    private var hostingView: HistoryWindowHostingView<HistoryWindowView>?
     private var outsideClickMonitor: Any?
     private var localOutsideClickMonitor: Any?
     private var isClosing = false
@@ -263,7 +264,10 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
                 for: itemID,
                 orderedIDs: store.items.map(\.id)
                ) {
-                HistoryScrollCoordinator.shared.queuePendingOffset(offset)
+                HistoryScrollCoordinator.shared.snapOffsetIfBound(
+                    offset,
+                    forScope: presentationPlan.resetsScope ? HistoryGroupSelection.all.storageValue : nil
+                )
             }
             inputState.requestPresentation(presentationPlan)
         }
@@ -774,6 +778,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         hostingView.layer?.borderWidth = 0
         hostingView.layer?.shadowOpacity = 0
         hostingView.layer?.masksToBounds = false
+        self.hostingView = hostingView
         panel.contentView = hostingView
         applyPanelMaterialState(to: panel)
         return panel
@@ -862,7 +867,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
 
     private func lockHistoryContentSize(for panel: NSPanel?, size: NSSize) {
         HistoryWindowPanelSizeLock.apply(to: panel, frameSize: size)
-        (panel?.contentView as? HistoryWindowHostingView<HistoryWindowView>)?.lockContentSize(size)
+        hostingView?.lockContentSize(size)
     }
 
     private func prepareHistoryContentLayerForAnimatedOrdering(
@@ -973,12 +978,13 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
     }
 
     private func applyPanelMaterialState(to panel: NSPanel) {
+        let isDarkMode = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let environment = HistoryGlassEnvironment(
             supportsNativeGlass: HistoryGlassRuntime.supportsNativeGlass,
             reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
             increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
-            isDarkMode: NSApp.effectiveAppearance.bestMatch(from: [.darkAqua]) == .darkAqua,
+            isDarkMode: isDarkMode,
             isWindowActive: panel.isKeyWindow,
             prefersLiquidGlass: appearanceSettings.usesLiquidGlass,
             prefersGlassMotion: appearanceSettings.glassMotionEnabled,
@@ -994,10 +1000,46 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         let backingState = HistoryGlassPanelBackingPolicy.resolve(plan: plan)
         let backgroundColor: NSColor = backingState.isOpaque ? .windowBackgroundColor : .clear
 
+        installPanelBackdropHostIfNeeded(for: panel, plan: plan)
+
         panel.isOpaque = backingState.isOpaque
         panel.backgroundColor = backgroundColor
         panel.contentView?.wantsLayer = true
         panel.contentView?.layer?.backgroundColor = backgroundColor.cgColor
+        hostingView?.wantsLayer = true
+        hostingView?.layer?.backgroundColor = backgroundColor.cgColor
+    }
+
+    private func installPanelBackdropHostIfNeeded(for panel: NSPanel, plan: HistoryGlassRenderPlan) {
+        guard let hostingView else {
+            return
+        }
+
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *), plan.path == .native {
+            let glassView: NSGlassEffectView
+            if let existing = panel.contentView as? NSGlassEffectView {
+                glassView = existing
+            } else {
+                glassView = NSGlassEffectView(frame: panel.contentView?.bounds ?? .zero)
+                glassView.autoresizingMask = [.width, .height]
+                glassView.wantsLayer = true
+                glassView.layer?.masksToBounds = false
+                glassView.contentView = hostingView
+                hostingView.frame = glassView.bounds
+                panel.contentView = glassView
+            }
+            glassView.style = .regular
+            glassView.cornerRadius = 0
+            glassView.tintColor = nil
+            return
+        }
+#endif
+        if panel.contentView !== hostingView {
+            hostingView.removeFromSuperview()
+            hostingView.frame = panel.contentView?.bounds ?? .zero
+            panel.contentView = hostingView
+        }
     }
 
     private func applyAppearancePreference() {

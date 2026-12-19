@@ -237,6 +237,8 @@ struct HorizontalScrollWheelRedirector: NSViewRepresentable {
         var scope: Scope
         private let injectedMonitorLifecycle: HistoryEventMonitorLifecycle?
         private var isDismantled = false
+        private var pendingWheelTargetX: CGFloat?
+        private var wheelAnimationGeneration: UInt64 = 0
         private lazy var monitorLifecycle = injectedMonitorLifecycle ?? HistoryEventMonitorLifecycle(
             install: { [weak self] in
                 guard let self,
@@ -329,10 +331,33 @@ struct HorizontalScrollWheelRedirector: NSViewRepresentable {
             let maxX = max(documentWidth - clipView.bounds.width, 0)
             let multiplier: CGFloat = event.hasPreciseScrollingDeltas ? 5.0 : 18.0
             let delta = -event.scrollingDeltaY * multiplier
-            let nextX = min(max(clipView.bounds.minX + delta, 0), maxX)
-            clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.minY))
-            scrollView.reflectScrolledClipView(clipView)
-            saveCardRailOffsetIfNeeded(nextX)
+            if !event.hasPreciseScrollingDeltas, scope == .cardRail {
+                let baseX = pendingWheelTargetX ?? clipView.bounds.minX
+                let nextX = min(max(baseX + delta, 0), maxX)
+                pendingWheelTargetX = nextX
+                wheelAnimationGeneration &+= 1
+                let generation = wheelAnimationGeneration
+                saveCardRailOffsetIfNeeded(nextX)
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.12
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    clipView.animator().setBoundsOrigin(NSPoint(x: nextX, y: clipView.bounds.minY))
+                } completionHandler: { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.wheelAnimationGeneration == generation else {
+                            return
+                        }
+                        self.pendingWheelTargetX = nil
+                        scrollView.reflectScrolledClipView(clipView)
+                    }
+                }
+            } else {
+                pendingWheelTargetX = nil
+                wheelAnimationGeneration &+= 1
+                let nextX = min(max(clipView.bounds.minX + delta, 0), maxX)
+                clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.minY))
+                scrollView.reflectScrolledClipView(clipView)
+            }
             return true
         }
 

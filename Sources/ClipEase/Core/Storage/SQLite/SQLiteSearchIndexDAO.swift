@@ -14,8 +14,37 @@ struct SQLiteSearchIDPage: Equatable, Sendable {
 }
 
 enum SQLiteSearchIndexDAO {
+    static let cjkIndexReadyStateKey = "cjk_index_ready"
+    static let searchIndexDirtyStateKey = "search_index_dirty"
+
+    static func isCJKIndexReady(in database: SQLiteDatabase) -> Bool {
+        let count = try? database.queryInt(
+            "SELECT COUNT(*) FROM clipboard_search_index_state WHERE key = ? AND value = '1'",
+            values: [.text(cjkIndexReadyStateKey)]
+        )
+        return (count ?? 0) > 0
+    }
+
+    static func markDirty(in database: SQLiteDatabase) throws {
+        try database.execute(
+            """
+            INSERT OR REPLACE INTO clipboard_search_index_state (key, value, updated_at)
+            VALUES (?, '1', ?)
+            """,
+            values: [.text(searchIndexDirtyStateKey), .double(Date().timeIntervalSince1970)]
+        )
+    }
+
+    private static func isSearchIndexDirty(in database: SQLiteDatabase) -> Bool {
+        let count = try? database.queryInt(
+            "SELECT COUNT(*) FROM clipboard_search_index_state WHERE key = ? AND value = '1'",
+            values: [.text(searchIndexDirtyStateKey)]
+        )
+        return (count ?? 0) > 0
+    }
+
     static func searchItemIDs(_ query: ClipboardSearchQuery, in database: SQLiteDatabase) throws -> [ClipboardItem.ID] {
-        guard let statement = searchItemsStatement(query) else {
+        guard let statement = searchItemsStatement(query, in: database) else {
             return []
         }
         let rows = try database.query(statement.sql, values: statement.values)
@@ -27,7 +56,7 @@ enum SQLiteSearchIndexDAO {
         after cursor: SQLiteSearchCursor?,
         in database: SQLiteDatabase
     ) throws -> SQLiteSearchIDPage {
-        guard let statement = searchStatement(query, after: cursor, offset: 0) else {
+        guard let statement = searchStatement(query, after: cursor, offset: 0, in: database) else {
             return SQLiteSearchIDPage(itemIDs: [], nextCursor: nil)
         }
         return page(from: try database.query(statement.sql, values: statement.values))
@@ -38,7 +67,7 @@ enum SQLiteSearchIndexDAO {
         after cursor: SQLiteSearchCursor?,
         in database: SQLiteDatabase
     ) async throws -> SQLiteSearchIDPage {
-        guard let statement = searchStatement(query, after: cursor, offset: 0) else {
+        guard let statement = searchStatement(query, after: cursor, offset: 0, in: database) else {
             return SQLiteSearchIDPage(itemIDs: [], nextCursor: nil)
         }
         let rows = try await database.queryCancellable(
@@ -53,7 +82,7 @@ enum SQLiteSearchIndexDAO {
         after cursor: SQLiteSearchCursor?,
         in database: SQLiteDatabase
     ) throws -> [String] {
-        guard let statement = searchStatement(query, after: cursor, offset: 0) else {
+        guard let statement = searchStatement(query, after: cursor, offset: 0, in: database) else {
             return []
         }
         let rows = try database.query(
@@ -64,6 +93,36 @@ enum SQLiteSearchIndexDAO {
     }
 
     static func ensureReady(in database: SQLiteDatabase) throws {
+        let initialLiveCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items WHERE is_deleted = 0")
+        let initialFTSCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items_fts")
+        let initialCJKFTSCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items_cjk_fts")
+        let isDirty = isSearchIndexDirty(in: database)
+
+        if isCJKIndexReady(in: database),
+           !isDirty,
+           initialLiveCount == initialFTSCount,
+           initialLiveCount == initialCJKFTSCount {
+            let latestFTSRowIsLive: Bool
+            if initialLiveCount == 0 {
+                latestFTSRowIsLive = true
+            } else {
+                latestFTSRowIsLive = try database.queryInt(
+                    """
+                    SELECT COUNT(*)
+                    FROM (
+                        SELECT item_id FROM clipboard_items_fts ORDER BY rowid DESC LIMIT 1
+                    ) AS latest_fts
+                    INNER JOIN clipboard_items
+                        ON clipboard_items.id = latest_fts.item_id
+                       AND clipboard_items.is_deleted = 0
+                    """
+                ) == 1
+            }
+            if latestFTSRowIsLive {
+                return
+            }
+        }
+
         try database.execute(
             """
             DELETE FROM clipboard_items_fts
@@ -72,55 +131,125 @@ enum SQLiteSearchIndexDAO {
             )
             """
         )
+        try database.execute(
+            """
+            DELETE FROM clipboard_items_cjk_fts
+            WHERE rowid NOT IN (SELECT rowid FROM clipboard_items_fts)
+               OR item_id NOT IN (
+                SELECT id FROM clipboard_items WHERE is_deleted = 0
+            )
+            """
+        )
 
         let itemCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items WHERE is_deleted = 0")
         let indexedCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items_fts")
-        guard indexedCount < itemCount else {
-            return
-        }
+        let batchLimit = 500
 
-        let batchLimit = 1_000
-        while true {
-            let rows = try database.query(
-                """
-                SELECT
-                    id, type, plain_text, url, link_title, link_subtitle,
-                    source_app_name, created_at
-                FROM clipboard_items
-                WHERE is_deleted = 0
-                  AND id NOT IN (SELECT item_id FROM clipboard_items_fts)
-                ORDER BY created_at DESC
-                LIMIT ?
-                """,
-                values: [.int(batchLimit)]
-            )
-            guard !rows.isEmpty else {
-                break
-            }
-
-            try database.execute("BEGIN IMMEDIATE TRANSACTION")
-            do {
-                for row in rows {
-                    guard let id = UUID(uuidString: row.requiredText("id")) else {
-                        continue
-                    }
-
-                    try insertText(SQLiteRowMapper.searchText(from: row), for: id, in: database)
+        if indexedCount < itemCount {
+            while true {
+                let rows = try database.query(
+                    """
+                    SELECT
+                        id, type, plain_text, url, link_title, link_subtitle,
+                        source_app_name, created_at
+                    FROM clipboard_items
+                    WHERE is_deleted = 0
+                      AND id NOT IN (SELECT item_id FROM clipboard_items_fts)
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    values: [.int(batchLimit)]
+                )
+                guard !rows.isEmpty else {
+                    break
                 }
-                try database.execute("COMMIT")
-            } catch {
-                try? database.execute("ROLLBACK")
-                throw error
+
+                try database.execute("BEGIN IMMEDIATE TRANSACTION")
+                do {
+                    for row in rows {
+                        guard let id = UUID(uuidString: row.requiredText("id")) else {
+                            continue
+                        }
+
+                        try insertText(SQLiteRowMapper.searchText(from: row), for: id, in: database)
+                    }
+                    try database.execute("COMMIT")
+                } catch {
+                    try? database.execute("ROLLBACK")
+                    throw error
+                }
+            }
+
+            try database.execute(
+                """
+                INSERT OR REPLACE INTO clipboard_search_index_state (key, value, updated_at)
+                VALUES ('last_rebuild_count', ?, ?)
+                """,
+                values: [.text("\(itemCount)"), .double(Date().timeIntervalSince1970)]
+            )
+        }
+
+        let cjkIndexedCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items_cjk_fts")
+        if cjkIndexedCount < itemCount {
+            while true {
+                let rows = try database.query(
+                    """
+                    SELECT
+                        rowid AS fts_rowid,
+                        item_id,
+                        search_text
+                    FROM clipboard_items_fts
+                    WHERE rowid NOT IN (SELECT rowid FROM clipboard_items_cjk_fts)
+                    LIMIT ?
+                    """,
+                    values: [.int(batchLimit)]
+                )
+                guard !rows.isEmpty else {
+                    break
+                }
+
+                try database.execute("BEGIN IMMEDIATE TRANSACTION")
+                do {
+                    for row in rows {
+                        let ftsRowID = row.requiredInt("fts_rowid")
+                        let itemID = row.requiredText("item_id")
+                        let searchText = row.requiredText("search_text")
+                        try database.execute(
+                            "INSERT INTO clipboard_items_cjk_fts (rowid, item_id, cjk_tokens) VALUES (?, ?, ?)",
+                            values: [
+                                .int(ftsRowID),
+                                .text(itemID),
+                                .text(SQLiteRowMapper.cjkSearchTokens(for: searchText))
+                            ]
+                        )
+                    }
+                    try database.execute("COMMIT")
+                } catch {
+                    try? database.execute("ROLLBACK")
+                    throw error
+                }
             }
         }
 
-        try database.execute(
-            """
-            INSERT OR REPLACE INTO clipboard_search_index_state (key, value, updated_at)
-            VALUES ('last_rebuild_count', ?, ?)
-            """,
-            values: [.text("\(itemCount)"), .double(Date().timeIntervalSince1970)]
-        )
+        let now = Date().timeIntervalSince1970
+        if !isCJKIndexReady(in: database) {
+            try database.execute(
+                """
+                INSERT OR REPLACE INTO clipboard_search_index_state (key, value, updated_at)
+                VALUES (?, '1', ?)
+                """,
+                values: [.text(cjkIndexReadyStateKey), .double(now)]
+            )
+        }
+        if isDirty {
+            try database.execute(
+                """
+                INSERT OR REPLACE INTO clipboard_search_index_state (key, value, updated_at)
+                VALUES (?, '0', ?)
+                """,
+                values: [.text(searchIndexDirtyStateKey), .double(now)]
+            )
+        }
     }
 
     static func insert(_ item: ClipboardItem, in database: SQLiteDatabase) throws {
@@ -136,6 +265,13 @@ enum SQLiteSearchIndexDAO {
                 .text(text)
             ]
         )
+        try database.execute(
+            "INSERT INTO clipboard_items_cjk_fts (rowid, item_id, cjk_tokens) VALUES (last_insert_rowid(), ?, ?)",
+            values: [
+                .text(id.uuidString),
+                .text(SQLiteRowMapper.cjkSearchTokens(for: text))
+            ]
+        )
     }
 
     static func delete(with ids: Set<ClipboardItem.ID>, in database: SQLiteDatabase) throws {
@@ -144,9 +280,14 @@ enum SQLiteSearchIndexDAO {
         }
 
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        let values = ids.map { SQLiteValue.text($0.uuidString) }
         try database.execute(
             "DELETE FROM clipboard_items_fts WHERE item_id IN (\(placeholders))",
-            values: ids.map { .text($0.uuidString) }
+            values: values
+        )
+        try database.execute(
+            "DELETE FROM clipboard_items_cjk_fts WHERE item_id IN (\(placeholders))",
+            values: values
         )
     }
 
@@ -155,11 +296,77 @@ enum SQLiteSearchIndexDAO {
         let values: [SQLiteValue]
     }
 
+    private struct TextMatchClause {
+        let fromSQL: String
+        let predicates: [String]
+        let values: [SQLiteValue]
+    }
+
+    private static func textMatchClause(
+        rawQuery: String,
+        substringTokens: [String],
+        usesFTS: Bool,
+        usesSubstringSearch: Bool,
+        in database: SQLiteDatabase
+    ) -> TextMatchClause {
+        if usesFTS {
+            return TextMatchClause(
+                fromSQL: """
+                    clipboard_items_fts
+                    INNER JOIN clipboard_items
+                        ON clipboard_items.id = clipboard_items_fts.item_id
+                    """,
+                predicates: ["clipboard_items_fts MATCH ?"],
+                values: [.text(SQLiteRowMapper.escapedFTS5Query(rawQuery))]
+            )
+        }
+
+        if usesSubstringSearch {
+            let instrPredicates = substringTokens.map { _ in
+                "instr(clipboard_items_fts.search_text, ?) > 0"
+            }
+            let instrValues = substringTokens.map(SQLiteValue.text)
+
+            if isCJKIndexReady(in: database),
+               let cjkQuery = SQLiteRowMapper.escapedCJKFTS5Query(for: substringTokens) {
+                return TextMatchClause(
+                    fromSQL: """
+                        clipboard_items_cjk_fts
+                        INNER JOIN clipboard_items_fts
+                            ON clipboard_items_fts.rowid = clipboard_items_cjk_fts.rowid
+                           AND clipboard_items_fts.item_id = clipboard_items_cjk_fts.item_id
+                        INNER JOIN clipboard_items
+                            ON clipboard_items.id = clipboard_items_cjk_fts.item_id
+                        """,
+                    predicates: ["clipboard_items_cjk_fts MATCH ?"] + instrPredicates,
+                    values: [.text(cjkQuery)] + instrValues
+                )
+            }
+
+            return TextMatchClause(
+                fromSQL: """
+                    clipboard_items_fts
+                    INNER JOIN clipboard_items
+                        ON clipboard_items.id = clipboard_items_fts.item_id
+                    """,
+                predicates: instrPredicates,
+                values: instrValues
+            )
+        }
+
+        return TextMatchClause(
+            fromSQL: "clipboard_items",
+            predicates: [],
+            values: []
+        )
+    }
+
     /// The compatibility `searchItems` API does not expose a cursor. Keep its
     /// projection narrow and avoid materializing the cursor columns in a CTE;
     /// cursor-aware callers use `searchStatement` below.
     private static func searchItemsStatement(
-        _ query: ClipboardSearchQuery
+        _ query: ClipboardSearchQuery,
+        in database: SQLiteDatabase
     ) -> SearchStatement? {
         let boundedLimit = max(0, query.limit)
         guard boundedLimit > 0 else {
@@ -177,59 +384,31 @@ enum SQLiteSearchIndexDAO {
         }
 
         let filter = searchFilterSQL(for: query.filters)
+        let textMatch = textMatchClause(
+            rawQuery: rawQuery,
+            substringTokens: substringTokens,
+            usesFTS: usesFTS,
+            usesSubstringSearch: usesSubstringSearch,
+            in: database
+        )
         var predicates = ["clipboard_items.is_deleted = 0"]
-        var values: [SQLiteValue] = []
-        let fromSQL: String
-        let orderSQL: String
-        if usesFTS {
-            predicates.append("clipboard_items_fts MATCH ?")
-            values.append(.text(SQLiteRowMapper.escapedFTS5Query(rawQuery)))
-            fromSQL = """
-                clipboard_items_fts
-                INNER JOIN clipboard_items
-                    ON clipboard_items.id = clipboard_items_fts.item_id
-                """
-            orderSQL = """
-                clipboard_items_fts.rank ASC,
-                clipboard_items.is_pinned DESC,
-                clipboard_items.created_at DESC,
-                COALESCE(clipboard_items.pinned_at, clipboard_items.created_at) DESC,
-                clipboard_items.id DESC
-                """
-        } else if usesSubstringSearch {
-            predicates.append(contentsOf: substringTokens.map { _ in
-                "instr(clipboard_items_fts.search_text, ?) > 0"
-            })
-            values.append(contentsOf: substringTokens.map(SQLiteValue.text))
-            fromSQL = """
-                clipboard_items_fts
-                INNER JOIN clipboard_items
-                    ON clipboard_items.id = clipboard_items_fts.item_id
-                """
-            orderSQL = """
-                clipboard_items.is_pinned DESC,
-                clipboard_items.created_at DESC,
-                COALESCE(clipboard_items.pinned_at, clipboard_items.created_at) DESC,
-                clipboard_items.id DESC
-                """
-        } else {
-            fromSQL = "clipboard_items"
-            orderSQL = """
-                clipboard_items.is_pinned DESC,
-                clipboard_items.created_at DESC,
-                COALESCE(clipboard_items.pinned_at, clipboard_items.created_at) DESC,
-                clipboard_items.id DESC
-                """
-        }
+        predicates.append(contentsOf: textMatch.predicates)
         predicates.append(contentsOf: filter.predicates)
+        var values = textMatch.values
         values.append(contentsOf: filter.values)
         values.append(.int(boundedLimit))
         values.append(.int(max(0, query.offset)))
+        let orderSQL = """
+            clipboard_items.is_pinned DESC,
+            clipboard_items.created_at DESC,
+            COALESCE(clipboard_items.pinned_at, clipboard_items.created_at) DESC,
+            clipboard_items.id DESC
+            """
 
         return SearchStatement(
             sql: """
                 SELECT clipboard_items.id
-                FROM \(fromSQL)
+                FROM \(textMatch.fromSQL)
                 WHERE \(predicates.joined(separator: "\n                  AND "))
                 ORDER BY \(orderSQL)
                 LIMIT ? OFFSET ?
@@ -241,7 +420,8 @@ enum SQLiteSearchIndexDAO {
     private static func searchStatement(
         _ query: ClipboardSearchQuery,
         after cursor: SQLiteSearchCursor?,
-        offset: Int
+        offset: Int,
+        in database: SQLiteDatabase
     ) -> SearchStatement? {
         let boundedLimit = max(0, query.limit)
         guard boundedLimit > 0 else {
@@ -259,58 +439,28 @@ enum SQLiteSearchIndexDAO {
         }
 
         let filter = searchFilterSQL(for: query.filters)
-        var basePredicates = ["clipboard_items.is_deleted = 0"]
-        var values: [SQLiteValue] = []
-        let fromSQL: String
-        let rankSQL: String
-        if usesFTS {
-            basePredicates.append("clipboard_items_fts MATCH ?")
-            values.append(.text(SQLiteRowMapper.escapedFTS5Query(rawQuery)))
-            fromSQL = """
-                clipboard_items_fts
-                INNER JOIN clipboard_items
-                    ON clipboard_items.id = clipboard_items_fts.item_id
-                """
-            rankSQL = "clipboard_items_fts.rank"
-        } else if usesSubstringSearch {
-            basePredicates.append(contentsOf: substringTokens.map { _ in
-                "instr(clipboard_items_fts.search_text, ?) > 0"
-            })
-            values.append(contentsOf: substringTokens.map(SQLiteValue.text))
-            fromSQL = """
-                clipboard_items_fts
-                INNER JOIN clipboard_items
-                    ON clipboard_items.id = clipboard_items_fts.item_id
-                """
-            rankSQL = "CAST(NULL AS REAL)"
-        } else {
-            fromSQL = "clipboard_items"
-            rankSQL = "CAST(NULL AS REAL)"
-        }
-        basePredicates.append(contentsOf: filter.predicates)
-        values.append(contentsOf: filter.values)
-
-        let cursorPredicate = searchCursorPredicate(
-            after: cursor,
-            usesFTS: usesFTS
+        let textMatch = textMatchClause(
+            rawQuery: rawQuery,
+            substringTokens: substringTokens,
+            usesFTS: usesFTS,
+            usesSubstringSearch: usesSubstringSearch,
+            in: database
         )
-        let orderSQL: String
-        if usesFTS {
-            orderSQL = """
-                match_rank ASC,
-                is_pinned DESC,
-                created_at DESC,
-                pinned_sort_at DESC,
-                id DESC
-                """
-        } else {
-            orderSQL = """
-                is_pinned DESC,
-                created_at DESC,
-                pinned_sort_at DESC,
-                id DESC
-                """
-        }
+        var basePredicates = ["clipboard_items.is_deleted = 0"]
+        basePredicates.append(contentsOf: textMatch.predicates)
+        basePredicates.append(contentsOf: filter.predicates)
+        var values = textMatch.values
+        values.append(contentsOf: filter.values)
+        let fromSQL = textMatch.fromSQL
+        let rankSQL = "CAST(NULL AS REAL)"
+
+        let cursorPredicate = searchCursorPredicate(after: cursor)
+        let orderSQL = """
+            is_pinned DESC,
+            created_at DESC,
+            pinned_sort_at DESC,
+            id DESC
+            """
         values.append(contentsOf: cursorPredicate.values)
         values.append(.int(boundedLimit))
         values.append(.int(max(0, offset)))
@@ -363,8 +513,7 @@ enum SQLiteSearchIndexDAO {
     }
 
     private static func searchCursorPredicate(
-        after cursor: SQLiteSearchCursor?,
-        usesFTS: Bool
+        after cursor: SQLiteSearchCursor?
     ) -> (sql: String, values: [SQLiteValue]) {
         guard let cursor else {
             return ("", [])
@@ -375,48 +524,6 @@ enum SQLiteSearchIndexDAO {
         let pinnedOrCreatedAt = cursor.pinnedOrCreatedAt.timeIntervalSince1970
         let id = cursor.id.uuidString
 
-        if usesFTS {
-            guard let rank = cursor.rank else {
-                return ("WHERE 0", [])
-            }
-            return (
-                sql: """
-                    WHERE (
-                        match_rank > ?
-                        OR (match_rank = ? AND is_pinned < ?)
-                        OR (
-                            match_rank = ?
-                            AND is_pinned = ?
-                            AND created_at < ?
-                        )
-                        OR (
-                            match_rank = ?
-                            AND is_pinned = ?
-                            AND created_at = ?
-                            AND pinned_sort_at < ?
-                        )
-                        OR (
-                            match_rank = ?
-                            AND is_pinned = ?
-                            AND created_at = ?
-                            AND pinned_sort_at = ?
-                            AND id < ?
-                        )
-                    )
-                    """,
-                values: [
-                    .double(rank),
-                    .double(rank), .int(pinned),
-                    .double(rank), .int(pinned), .double(createdAt),
-                    .double(rank), .int(pinned), .double(createdAt), .double(pinnedOrCreatedAt),
-                    .double(rank), .int(pinned), .double(createdAt), .double(pinnedOrCreatedAt), .text(id)
-                ]
-            )
-        }
-
-        guard cursor.rank == nil else {
-            return ("WHERE 0", [])
-        }
         return (
             sql: """
                 WHERE (

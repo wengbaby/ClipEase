@@ -97,6 +97,7 @@ struct SQLiteClipboardStore: ClipboardHistoryRepository {
                 try database.execute("DELETE FROM item_assets")
                 try database.execute("DELETE FROM clipboard_item_files")
                 try database.execute("DELETE FROM clipboard_items_fts")
+                try database.execute("DELETE FROM clipboard_items_cjk_fts")
                 try database.execute("DELETE FROM clipboard_search_index_state")
                 try database.execute("DELETE FROM clipboard_items")
 
@@ -578,6 +579,7 @@ struct SQLiteClipboardStore: ClipboardHistoryRepository {
                 try database.execute("DELETE FROM item_assets")
                 try database.execute("DELETE FROM clipboard_item_files")
                 try database.execute("DELETE FROM clipboard_items_fts")
+                try database.execute("DELETE FROM clipboard_items_cjk_fts")
                 try database.execute("DELETE FROM clipboard_search_index_state")
                 try database.execute("DELETE FROM clipboard_items")
                 try database.execute("DELETE FROM groups")
@@ -750,7 +752,14 @@ struct SQLiteClipboardStore: ClipboardHistoryRepository {
                 WHERE type = 'index' AND name = 'idx_clipboard_items_live_order'
                 """
             ) == 1
-            guard userVersion == Self.currentSchemaVersion, measuredIndexExists else {
+            let cjkTableExists = try database.queryInt(
+                """
+                SELECT COUNT(*)
+                FROM sqlite_master
+                WHERE type = 'table' AND name = 'clipboard_items_cjk_fts'
+                """
+            ) == 1
+            guard userVersion == Self.currentSchemaVersion, measuredIndexExists, cjkTableExists else {
                 database.close()
                 return nil
             }
@@ -886,23 +895,32 @@ struct SQLiteClipboardStore: ClipboardHistoryRepository {
             WHERE type = 'index' AND name = 'idx_clipboard_items_live_order'
             """
         ) == 1
-        guard !indexExists else {
-            Self.measuredIndexReadiness.insert(readinessKey)
-            return
+        if !indexExists {
+            try database.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_clipboard_items_live_order
+                ON clipboard_items(
+                    is_pinned DESC,
+                    created_at DESC,
+                    COALESCE(pinned_at, created_at) DESC,
+                    id DESC
+                )
+                WHERE is_deleted = 0
+                """
+            )
         }
 
-        try database.execute(
+        let cjkTableExists = try database.queryInt(
             """
-            CREATE INDEX IF NOT EXISTS idx_clipboard_items_live_order
-            ON clipboard_items(
-                is_pinned DESC,
-                created_at DESC,
-                COALESCE(pinned_at, created_at) DESC,
-                id DESC
-            )
-            WHERE is_deleted = 0
+            SELECT COUNT(*)
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'clipboard_items_cjk_fts'
             """
-        )
+        ) == 1
+        if !cjkTableExists {
+            try SQLiteSchemaManager.ensureCJKSearchIndexTable(in: database)
+        }
+
         Self.measuredIndexReadiness.insert(readinessKey)
     }
 

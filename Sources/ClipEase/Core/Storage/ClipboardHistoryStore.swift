@@ -2027,9 +2027,9 @@ final class ClipboardHistoryStore: ObservableObject {
             cursor: nextPersistedItemCursor
         )
         let persistence = persistence
-        let task = Task(priority: .utility) {
+        let task = Task(priority: .userInitiated) {
             let startedAt = CFAbsoluteTimeGetCurrent()
-            let page = await Task.detached(priority: .utility) {
+            let page = await Task.detached(priority: .userInitiated) {
                 persistence.loadItemPage(
                     limit: request.limit,
                     after: request.cursor
@@ -2114,8 +2114,9 @@ final class ClipboardHistoryStore: ObservableObject {
     }
 
     private func appendLoadedItems(_ page: [ClipboardItem]) {
-        let existingIDs = Set(items.map(\.id))
         let validGroupIDs = Set(groups.map(\.id))
+        var seenNewIDs = Set<ClipboardItem.ID>()
+        seenNewIDs.reserveCapacity(page.count)
         let newItems = page.filter { item in
             let isExpired = activeRetentionCutoff.map { cutoff in
                 !item.isPinned
@@ -2123,18 +2124,47 @@ final class ClipboardHistoryStore: ObservableObject {
                     && item.groupID.map(validGroupIDs.contains) != true
             } ?? false
             return !isExpired
-                && !existingIDs.contains(item.id)
+                && itemIndex(for: item.id) == nil
                 && !pendingDeletedItemIDs.contains(item.id)
                 && item.groupID.map(pendingDeletedGroupIDs.contains) != true
+                && seenNewIDs.insert(item.id).inserted
         }
         guard !newItems.isEmpty else {
             return
         }
 
-        items.append(contentsOf: newItems)
-        sortItems()
-        for item in newItems {
-            addRecentHash(for: item)
+        var isOrderedTailAppend = true
+        if let lastExisting = items.last,
+           let firstNew = newItems.first,
+           Self.shouldSortBefore(firstNew, lastExisting) {
+            isOrderedTailAppend = false
+        }
+        if isOrderedTailAppend, newItems.count > 1 {
+            for index in 0..<(newItems.count - 1) {
+                if Self.shouldSortBefore(newItems[index + 1], newItems[index]) {
+                    isOrderedTailAppend = false
+                    break
+                }
+            }
+        }
+
+        if isOrderedTailAppend {
+            let startIndex = items.count
+            items.append(contentsOf: newItems)
+            updateItemIndexes(startingAt: startIndex)
+            for item in newItems {
+                domainStore.incrementGroupCount(for: item.groupID)
+                addRecentHash(for: item)
+            }
+        } else {
+            var merged = items
+            merged.append(contentsOf: newItems)
+            merged.sort(by: Self.shouldSortBefore)
+            items = merged
+            rebuildItemIndexes()
+            for item in newItems {
+                addRecentHash(for: item)
+            }
         }
     }
 

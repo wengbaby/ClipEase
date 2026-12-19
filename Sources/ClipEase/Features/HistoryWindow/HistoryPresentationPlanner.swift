@@ -67,7 +67,7 @@ enum HistoryPresentationPlanner {
     static func leadingOffset(
         for itemID: ClipboardItem.ID,
         orderedIDs: [ClipboardItem.ID],
-        itemStride: CGFloat = 270
+        itemStride: CGFloat = HistoryWindowPanelMetrics.itemStride
     ) -> CGFloat? {
         guard let index = orderedIDs.firstIndex(of: itemID) else {
             return nil

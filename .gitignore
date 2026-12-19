@@ -1,9 +1,11 @@
 .DS_Store
 /.agents/
+/.agent/
 /.serena/
 /.codegraph/
 /.codex/
 /.trellis/
+/graphify-out/
 /.build
 /*.profraw
 /dist

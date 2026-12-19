@@ -609,19 +609,12 @@ private func enterpriseStorageExerciseSearchCursorBranches(
     let query = ClipboardSearchQuery(text: "needle", limit: 10)
 
     repository.replace(items: [unpinned])
-    let rankAfter = try repository.searchPage(
-        query,
-        after: enterpriseStorageSearchCursor(item: pinned, rank: -1),
-        cancellation: ClipboardSearchCancellationToken()
-    )
-    #expect(rankAfter.items.map(\.id) == [unpinned.id])
-
-    let incompatibleRank = try repository.searchPage(
+    let cursorWithNilRank = try repository.searchPage(
         query,
         after: enterpriseStorageSearchCursor(item: pinned, rank: nil),
         cancellation: ClipboardSearchCancellationToken()
     )
-    #expect(incompatibleRank.items.isEmpty)
+    #expect(cursorWithNilRank.items.map(\.id) == [unpinned.id])
 
     repository.replace(items: [unpinned])
     #expect(

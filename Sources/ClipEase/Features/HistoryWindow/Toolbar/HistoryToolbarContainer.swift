@@ -153,42 +153,28 @@ extension HistoryWindowView {
                 availableWidth: proxy.size.width,
                 isSearchExpanded: searchUIState.shouldShowField
             )
+            let expandedSearchWidth = HistoryGlassToolbarWidthPolicy.resolve(
+                availableWidth: proxy.size.width,
+                isSearchExpanded: true
+            ).searchWidth
 
             ScrollViewReader { scrollProxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         searchField
+                            .frame(width: expandedSearchWidth, alignment: .leading)
                             .frame(width: widthPlan.searchWidth, alignment: .leading)
+                            .clipped()
                             .id("search-field")
 
-                        Group {
-                            searchToggleButton
-                                .id("search-toggle")
-
-                            allHistoryGroupButton
-                                .id(HistoryGroupSelection.all.scrollID)
-
-                            systemGroupButton(.pinned)
-                                .id(HistoryGroupSelection.pinned.scrollID)
-
-                            ForEach(store.groups) { group in
-                                groupButton(group, compact: isSearchControlExpanded)
-                                    .id(HistoryGroupSelection.group(group.id).scrollID)
-                            }
-
-                            if !isSearchControlExpanded {
-                                newGroupButton
-                                    .id("new-group")
-                            }
-
-                            if isSearchControlExpanded || isSearchActive {
-                                resultCountBadge
-                                    .id("result-count")
-                            }
-                        }
+                        topTrackControlButtons
                     }
                     .frame(minWidth: widthPlan.trackWidth, alignment: .center)
                     .padding(.vertical, 1)
+                    .animation(
+                        .easeInOut(duration: glassEnvironment.reduceMotion ? 0.12 : 0.22),
+                        value: searchUIState.shouldShowField
+                    )
                 }
                 .background(HorizontalScrollWheelRedirector(
                     scope: .auxiliaryRail,
@@ -227,6 +213,50 @@ extension HistoryWindowView {
             Button(L("取消"), role: .cancel) {}
         } message: { group in
             Text(L("会删除“\(group.name)”中的 \(store.itemCount(inGroup: group.id)) 条内容，无法恢复。"))
+        }
+    }
+
+    @ViewBuilder
+    private var topTrackControlButtons: some View {
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *), controlsGlassPlan.path == .native {
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    topTrackControlItems
+                }
+            }
+        } else {
+            topTrackControlItems
+        }
+#else
+        topTrackControlItems
+#endif
+    }
+
+    @ViewBuilder
+    private var topTrackControlItems: some View {
+        searchToggleButton
+            .id("search-toggle")
+
+        allHistoryGroupButton
+            .id(HistoryGroupSelection.all.scrollID)
+
+        systemGroupButton(.pinned)
+            .id(HistoryGroupSelection.pinned.scrollID)
+
+        ForEach(store.groups) { group in
+            groupButton(group, compact: isSearchControlExpanded)
+                .id(HistoryGroupSelection.group(group.id).scrollID)
+        }
+
+        if !isSearchControlExpanded {
+            newGroupButton
+                .id("new-group")
+        }
+
+        if isSearchControlExpanded || isSearchActive {
+            resultCountBadge
+                .id("result-count")
         }
     }
 }

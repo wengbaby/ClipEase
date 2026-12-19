@@ -15,36 +15,65 @@ struct SearchInteractionScreenFrameReader: NSViewRepresentable {
     func updateNSView(_ nsView: ReadingView, context: Context) {
         nsView.onFrameChange = onFrameChange
         nsView.isActive = isActive
-        DispatchQueue.main.async {
-            nsView.reportFrame()
-        }
     }
 
     final class ReadingView: NSView {
         var onFrameChange: ((CGRect?) -> Void)?
         private var lastReportedFrame: CGRect?
+        private var pendingReportTask: Task<Void, Never>?
         var isActive = false {
             didSet {
-                reportFrame()
+                guard oldValue != isActive else {
+                    return
+                }
+                if isActive {
+                    scheduleReportFrame(delayNanoseconds: 260_000_000)
+                } else {
+                    pendingReportTask?.cancel()
+                    pendingReportTask = nil
+                    reportFrameImmediately()
+                }
             }
         }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            reportFrame()
+            if isActive {
+                scheduleReportFrame(delayNanoseconds: 260_000_000)
+            } else {
+                reportFrameImmediately()
+            }
         }
 
         override func setFrameSize(_ newSize: NSSize) {
             super.setFrameSize(newSize)
-            reportFrame()
+            guard isActive else {
+                return
+            }
+            scheduleReportFrame(delayNanoseconds: 260_000_000)
         }
 
         override func setFrameOrigin(_ newOrigin: NSPoint) {
             super.setFrameOrigin(newOrigin)
-            reportFrame()
+            guard isActive else {
+                return
+            }
+            scheduleReportFrame(delayNanoseconds: 260_000_000)
         }
 
-        func reportFrame() {
+        private func scheduleReportFrame(delayNanoseconds: UInt64) {
+            pendingReportTask?.cancel()
+            pendingReportTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+                guard !Task.isCancelled, let self else {
+                    return
+                }
+                self.pendingReportTask = nil
+                self.reportFrameImmediately()
+            }
+        }
+
+        func reportFrameImmediately() {
             guard isActive,
                   let window else {
                 if lastReportedFrame != nil {

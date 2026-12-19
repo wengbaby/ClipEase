@@ -21,10 +21,11 @@ final class PreviewAssetPreheater: ObservableObject {
     private var task: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var isEnabled = false
+    private var inFlightItemIDs: Set<HistoryPreviewItem.ID> = []
 
     init(
-        initialDelayNanoseconds: UInt64 = 260_000_000,
-        interBatchDelayNanoseconds: UInt64 = 80_000_000,
+        initialDelayNanoseconds: UInt64 = 60_000_000,
+        interBatchDelayNanoseconds: UInt64 = 40_000_000,
         loader: @escaping Loader = PreviewAssetPreheater.loadAssets,
         publisher: @escaping Publisher = { asset in
             ImageMemoryCache.shared.store(asset.image, for: asset.cacheKey)
@@ -74,17 +75,25 @@ final class PreviewAssetPreheater: ObservableObject {
             return nil
         }
 
-        task?.cancel()
-        generation &+= 1
-        let requestedGeneration = generation
         let requestedItems = Self.itemsToPreheat(
             items: items,
             visibleWindow: visibleWindow
-        ).filter(Self.hasPreheatableAsset)
+        ).filter(Self.needsPreheat)
         guard !requestedItems.isEmpty else {
-            task = nil
-            return nil
+            return task
         }
+
+        let requestedIDs = Set(requestedItems.map(\.id))
+        if let existingTask = task,
+           !existingTask.isCancelled,
+           requestedIDs.isSubset(of: inFlightItemIDs) {
+            return existingTask
+        }
+
+        task?.cancel()
+        generation &+= 1
+        let requestedGeneration = generation
+        inFlightItemIDs = requestedIDs
 
         let loader = self.loader
         let initialDelayNanoseconds = self.initialDelayNanoseconds
@@ -144,6 +153,7 @@ final class PreviewAssetPreheater: ObservableObject {
         generation &+= 1
         task?.cancel()
         task = nil
+        inFlightItemIDs.removeAll()
     }
 
     private func isCurrent(_ requestedGeneration: UInt64) -> Bool {
@@ -167,12 +177,21 @@ final class PreviewAssetPreheater: ObservableObject {
             return
         }
         task = nil
+        inFlightItemIDs.removeAll()
     }
 
-    nonisolated private static func hasPreheatableAsset(
+    private static func needsPreheat(
         _ item: HistoryPreviewItem
     ) -> Bool {
-        item.imageFileName != nil || item.iconFileName != nil
+        if let imageFileName = item.imageFileName,
+           ImageMemoryCache.shared.cachedImage(for: "history-thumbnail:\(imageFileName)") == nil {
+            return true
+        }
+        if let iconFileName = item.iconFileName,
+           ImageMemoryCache.shared.cachedImage(for: "app-icon:\(iconFileName)") == nil {
+            return true
+        }
+        return false
     }
 
     nonisolated private static func loadAssets(

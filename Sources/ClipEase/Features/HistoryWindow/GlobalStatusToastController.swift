@@ -131,18 +131,17 @@ final class GlobalStatusToastController {
 
 private struct GlobalStatusToastView: View {
     let text: String
-    private let hudForeground = Color(red: 106 / 255, green: 107 / 255, blue: 109 / 255)
 
     var body: some View {
         VStack(spacing: 22) {
             Image(systemName: statusIconName)
                 .font(.system(size: 70, weight: .regular))
-                .foregroundStyle(hudForeground)
+                .foregroundStyle(.primary.opacity(0.82))
                 .frame(height: 82)
 
             Text(text)
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(hudForeground)
+                .foregroundStyle(.primary.opacity(0.88))
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
                 .minimumScaleFactor(0.72)
@@ -150,11 +149,26 @@ private struct GlobalStatusToastView: View {
         }
         .padding(.top, 34)
         .frame(width: 200, height: 200, alignment: .top)
-        .background(
+        .background { toastSurface }
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var toastSurface: some View {
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *),
+           AppearanceSettings.shared.usesLiquidGlass,
+           !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            Color.clear
+                .glassEffect(.regular, in: .rect(cornerRadius: 18))
+        } else {
             SystemHUDVisualEffect()
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+#else
+        SystemHUDVisualEffect()
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+#endif
     }
 
     private var statusIconName: String {

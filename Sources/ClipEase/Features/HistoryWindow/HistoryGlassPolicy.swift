@@ -125,21 +125,10 @@ struct HistoryGlassSearchSurfaceStyle: Equatable, Sendable {
     let cornerRadius: Double
 }
 
-struct HistoryGlassToolbarLayoutStyle: Equatable, Sendable {
-    let fillsAvailableWidth: Bool
-    let horizontalInset: Double
-    let cornerRadius: Double
-}
-
 struct HistoryGlassToolbarWidthPlan: Equatable, Sendable {
     let trackWidth: Double
     let searchWidth: Double
     let groupRailMinimumWidth: Double
-}
-
-struct HistoryGlassToolbarCenterLayout: Equatable, Sendable {
-    let searchCenterX: Double
-    let searchWidth: Double
 }
 
 struct HistoryGlassToolbarControlStyle: Equatable, Sendable {
@@ -171,41 +160,6 @@ enum HistoryGlassSearchSurfacePolicy {
             cornerRadius: 9
         )
     }
-}
-
-enum HistoryGlassToolbarCenterLayoutPolicy {
-    private static let preferredSearchWidth = 360.0
-    private static let minimumSearchWidth = 160.0
-    private static let minimumRailClearance = 16.0
-
-    static func resolve(
-        contentWidth: Double,
-        leadingControlsWidth: Double,
-        trailingControlsWidth: Double,
-        isSearchExpanded: Bool
-    ) -> HistoryGlassToolbarCenterLayout {
-        let safeContentWidth = max(0, contentWidth)
-        let centeredWidthBudget = max(
-            0,
-            safeContentWidth - 2 * max(leadingControlsWidth, trailingControlsWidth) - minimumRailClearance * 2
-        )
-        let searchWidth = isSearchExpanded
-            ? max(minimumSearchWidth, min(preferredSearchWidth, centeredWidthBudget))
-            : 0
-
-        return HistoryGlassToolbarCenterLayout(
-            searchCenterX: safeContentWidth / 2,
-            searchWidth: min(searchWidth, safeContentWidth)
-        )
-    }
-}
-
-enum HistoryGlassToolbarLayoutPolicy {
-    static let style = HistoryGlassToolbarLayoutStyle(
-        fillsAvailableWidth: true,
-        horizontalInset: 0,
-        cornerRadius: 16
-    )
 }
 
 enum HistoryGlassToolbarWidthPolicy {
@@ -385,11 +339,8 @@ enum HistoryNativeGlassSurfacePolicy {
         switch role {
         case .panel, .controls:
             return true
-        case .selectedCard:
-            return true
-        case .card:
-            return cardStyle == .liquidGlass
-        case .focusRing, .popover:
+        case .card, .selectedCard, .focusRing, .popover:
+            // 禁止 glass-on-glass：卡片轨道作为底座玻璃上的内容层，不创建独立离屏玻璃 pass。
             return false
         }
     }
@@ -441,8 +392,11 @@ struct HistoryGlassSceneComposition: Equatable, Sendable {
     }
 
     var controlsNativeGlassSurfaceCount: Int {
-        // The current HistoryWindowView does not mount a native controls surface.
-        0
+        HistoryNativeGlassSurfacePolicy.rendersSurface(
+            role: .controls,
+            plan: controlsPlan,
+            cardStyle: .liquidGlass
+        ) ? 1 : 0
     }
 
     var nativeGlassSurfaceCount: Int {
@@ -463,7 +417,6 @@ struct HistoryGlassSceneComposition: Equatable, Sendable {
     }
 
     var controlsBackdropCount: Int {
-        // controlsPlan is retained for future composition, but is not rendered today.
         0
     }
 
@@ -479,6 +432,6 @@ struct HistoryGlassSceneComposition: Equatable, Sendable {
         panelBackdropCount + panelNativeGlassSurfaceCount <= 1 &&
             controlsBackdropCount + controlsNativeGlassSurfaceCount <= 1 &&
             cardBackdropCount == 0 &&
-            cardNativeGlassSurfaceCount <= 20
+            cardNativeGlassSurfaceCount == 0
     }
 }

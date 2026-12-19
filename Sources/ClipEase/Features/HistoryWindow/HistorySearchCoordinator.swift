@@ -118,8 +118,6 @@ final class HistorySearchCoordinator: ObservableObject {
                 return
             }
 
-            PerformanceDiagnosticsService.shared.recordResourceCheckpoint("search.filter.start")
-
             let filterStartedAt = CFAbsoluteTimeGetCurrent()
             let filterTask = Task.detached(priority: .userInitiated) {
                 try Self.searchAndFilterInitialResults(
@@ -176,7 +174,11 @@ final class HistorySearchCoordinator: ObservableObject {
         var canLoadMore = false
         var offset = 0
 
-        let sourceByID = Dictionary(uniqueKeysWithValues: request.sourceItems.map { ($0.id, $0) })
+        var sourceByID: [HistoryPreviewItem.ID: HistoryPreviewItem] = [:]
+        sourceByID.reserveCapacity(min(request.sourceItems.count, 200))
+        for item in request.sourceItems.prefix(200) {
+            sourceByID[item.id] = item
+        }
 
         repeat {
             try Task.checkCancellation()
@@ -199,7 +201,9 @@ final class HistorySearchCoordinator: ObservableObject {
             }
             mergedPreviewItems.append(contentsOf: mergedPage)
 
-            let itemsToFilter = mergedPreviewItems.isEmpty ? request.sourceItems : mergedPreviewItems
+            let itemsToFilter = (request.isSearchActive || !mergedPreviewItems.isEmpty)
+                ? mergedPreviewItems
+                : request.sourceItems
             filteredItems = try HistorySearchController.filterItems(
                 itemsToFilter,
                 selectedGroup: request.selectedGroup,

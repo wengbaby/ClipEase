@@ -367,11 +367,11 @@ extension ClipboardHistoryRepository {
         }
         matches.sort(by: clipboardHistoryStableOrder)
 
-        let rank: Double? = usesTextSearch ? 0 : nil
+        let rank: Double? = nil
         let eligibleMatches: [ClipboardItem]
         if let cursor {
             eligibleMatches = matches.filter {
-                clipboardHistoryItem($0, rank: rank, appearsAfter: cursor)
+                clipboardHistoryItem($0, appearsAfter: cursor)
             }
         } else {
             eligibleMatches = matches
@@ -550,16 +550,8 @@ private func clipboardHistoryItem(
 
 private func clipboardHistoryItem(
     _ item: ClipboardItem,
-    rank: Double?,
     appearsAfter cursor: ClipboardSearchCursor
 ) -> Bool {
-    if rank != cursor.rank {
-        guard let rank,
-              let cursorRank = cursor.rank else {
-            return false
-        }
-        return rank > cursorRank
-    }
     if item.isPinned != cursor.isPinned {
         return !item.isPinned && cursor.isPinned
     }

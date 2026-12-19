@@ -123,6 +123,8 @@ struct SQLiteSchemaManager {
             )
             """)
 
+        try Self.ensureCJKSearchIndexTable(in: database)
+
         try database.execute("""
             CREATE TABLE IF NOT EXISTS clipboard_search_index_state (
                 key TEXT PRIMARY KEY,
@@ -195,6 +197,16 @@ struct SQLiteSchemaManager {
         try database.execute(
             "CREATE INDEX IF NOT EXISTS idx_item_ocr_results_status ON item_ocr_results(status)"
         )
+    }
+
+    static func ensureCJKSearchIndexTable(in database: SQLiteDatabase) throws {
+        try database.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_items_cjk_fts USING fts5(
+                item_id UNINDEXED,
+                cjk_tokens,
+                tokenize='unicode61'
+            )
+            """)
     }
 
     func recordSchemaVersion(in database: SQLiteDatabase) throws {

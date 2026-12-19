@@ -2,6 +2,11 @@ import SwiftUI
 import AppKit
 import QuartzCore
 
+@MainActor
+private final class RailAnchorProviderBox {
+    weak var provider: (any HistoryCardRailAnchorProvider)?
+}
+
 struct HistoryWindowView: View {
     @ObservedObject var store: ClipboardHistoryStore
     @ObservedObject var previewState: HistoryPreviewState
@@ -14,7 +19,7 @@ struct HistoryWindowView: View {
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var searchCoordinator = HistorySearchCoordinator()
     @StateObject var previewCoordinator = HistoryPreviewCoordinator()
-    @StateObject private var viewportStore = HistoryViewportStore()
+    @State private var viewportStore = HistoryViewportStore()
     @StateObject private var groupAppearanceCoordinator = GroupAppearanceCoordinator()
     @StateObject private var groupMouseMonitorRegistry = HistoryGroupMouseMonitorRegistry()
     @StateObject private var assetPreheater = PreviewAssetPreheater()
@@ -27,7 +32,9 @@ struct HistoryWindowView: View {
     let onClosePreview: () -> Void
     let onCreateText: (ClipboardGroup.ID?) -> Void
 
-    @State private var cardInteractionState = HistoryWindowCardInteractionState()
+    @State private var selectedCardItemID: HistoryPreviewItem.ID?
+    @State private var cardInteractionStore = HistoryCardInteractionStore()
+    @State private var railAnchorProviderBox = RailAnchorProviderBox()
     @State private var statusState = HistoryWindowStatusState()
     @State var hostWindow: NSWindow?
     @State var searchUIState = HistoryWindowSearchUIState()
@@ -53,6 +60,9 @@ struct HistoryWindowView: View {
     @State var focusState = HistoryWindowFocusState()
     @State private var pendingKeyboardFocusClearTask: Task<Void, Never>?
     @State private var glassEnvironmentRevision = 0
+    @State private var cachedReduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    @State private var cachedReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    @State private var cachedIncreaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
     @State private var lastAppliedPresentationRequestID: UUID?
     @State private var observedStoreItemIDs: Set<ClipboardItem.ID>?
     @State private var observedGroupSelection: HistoryGroupSelection?
@@ -95,8 +105,8 @@ struct HistoryWindowView: View {
     private var groupTypography: AppearanceTypography { appearanceSettings.typography(for: .group) }
     private var toolbarButtonTypography: AppearanceTypography { appearanceSettings.typography(for: .toolbarButton) }
     private let horizontalContentPadding: CGFloat = 28
-    private let horizontalCardSpacing: CGFloat = 20
-    let historyCardWidth: CGFloat = 250
+    private let horizontalCardSpacing: CGFloat = HistoryWindowPanelMetrics.horizontalCardSpacing
+    let historyCardWidth: CGFloat = HistoryWindowPanelMetrics.cardWidth
     private let latestItemEntranceDuration: TimeInterval = 1.15
     let latestItemEntranceSheenDuration: TimeInterval = 1.8
     private let pendingItemScrollMaxRetryCount = 6
@@ -113,9 +123,9 @@ struct HistoryWindowView: View {
         _ = glassEnvironmentRevision
         return HistoryGlassEnvironment(
             supportsNativeGlass: HistoryGlassRuntime.supportsNativeGlass,
-            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
-            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-            increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+            reduceTransparency: cachedReduceTransparency,
+            reduceMotion: cachedReduceMotion,
+            increaseContrast: cachedIncreaseContrast,
             isDarkMode: colorScheme == .dark,
             isWindowActive: hostWindow?.isKeyWindow ?? true,
             prefersLiquidGlass: appearanceSettings.usesLiquidGlass,
@@ -134,7 +144,7 @@ struct HistoryWindowView: View {
         HistoryGlassPolicy.resolve(role: .panel, environment: glassEnvironment)
     }
 
-    private var controlsGlassPlan: HistoryGlassRenderPlan {
+    var controlsGlassPlan: HistoryGlassRenderPlan {
         HistoryGlassPolicy.resolve(role: .controls, environment: glassEnvironment)
     }
 
@@ -145,13 +155,12 @@ struct HistoryWindowView: View {
         )
     }
 
-    private var toolbarGlassLayout: HistoryGlassToolbarLayoutStyle {
-        HistoryGlassToolbarLayoutPolicy.style
-    }
-
     private var toolbarGlassControlStyle: HistoryGlassToolbarControlStyle {
         HistoryGlassToolbarControlPolicy.style
     }
+
+    var cardRailViewportStore: HistoryViewportStore { viewportStore }
+    var cardRailInteractionStore: HistoryCardInteractionStore { cardInteractionStore }
 
     var selectedItemID: HistoryPreviewItem.ID? {
         get {
@@ -159,9 +168,14 @@ struct HistoryWindowView: View {
                lastAppliedPresentationRequestID != request.id {
                 return request.plan.selectedID
             }
-            return cardInteractionState.selectedItemID
+            return selectedCardItemID
         }
-        nonmutating set { cardInteractionState.select(newValue) }
+        nonmutating set {
+            guard selectedCardItemID != newValue else {
+                return
+            }
+            selectedCardItemID = newValue
+        }
     }
 
     var trackedCardGeometryIDs: Set<HistoryPreviewItem.ID> {
@@ -174,38 +188,38 @@ struct HistoryWindowView: View {
     }
 
     var enteringItemIDs: Set<ClipboardItem.ID> {
-        get { cardInteractionState.enteringItemIDs }
-        nonmutating set { cardInteractionState.enteringItemIDs = newValue }
+        get { cardInteractionStore.enteringItemIDs }
+        nonmutating set { cardInteractionStore.enteringItemIDs = newValue }
     }
 
     private var enteringItemClearTask: Task<Void, Never>? {
-        get { cardInteractionState.enteringItemClearTask }
-        nonmutating set { cardInteractionState.enteringItemClearTask = newValue }
+        get { cardInteractionStore.enteringItemClearTask }
+        nonmutating set { cardInteractionStore.enteringItemClearTask = newValue }
     }
 
     var entranceSheenItemIDs: Set<ClipboardItem.ID> {
-        get { cardInteractionState.entranceSheenItemIDs }
-        nonmutating set { cardInteractionState.entranceSheenItemIDs = newValue }
+        get { cardInteractionStore.entranceSheenItemIDs }
+        nonmutating set { cardInteractionStore.entranceSheenItemIDs = newValue }
     }
 
     var entranceSheenStartTime: CFTimeInterval? {
-        get { cardInteractionState.entranceSheenStartTime }
-        nonmutating set { cardInteractionState.entranceSheenStartTime = newValue }
+        get { cardInteractionStore.entranceSheenStartTime }
+        nonmutating set { cardInteractionStore.entranceSheenStartTime = newValue }
     }
 
     private var entranceSheenClearTask: Task<Void, Never>? {
-        get { cardInteractionState.entranceSheenClearTask }
-        nonmutating set { cardInteractionState.entranceSheenClearTask = newValue }
+        get { cardInteractionStore.entranceSheenClearTask }
+        nonmutating set { cardInteractionStore.entranceSheenClearTask = newValue }
     }
 
     var hoveredCardID: HistoryPreviewItem.ID? {
-        get { cardInteractionState.hoveredCardID }
-        nonmutating set { cardInteractionState.hoveredCardID = newValue }
+        get { cardInteractionStore.hoveredCardID }
+        nonmutating set { cardInteractionStore.hoveredCardID = newValue }
     }
 
     var pressedCardID: HistoryPreviewItem.ID? {
-        get { cardInteractionState.pressedCardID }
-        nonmutating set { cardInteractionState.pressedCardID = newValue }
+        get { cardInteractionStore.pressedCardID }
+        nonmutating set { cardInteractionStore.pressedCardID = newValue }
     }
 
     private var items: [HistoryPreviewItem] {
@@ -285,7 +299,7 @@ struct HistoryWindowView: View {
         )
     }
 
-    private var historyRailVisibleWindow: Range<Int> {
+    var historyRailVisibleWindow: Range<Int> {
         historyRailViewportContext.visibleWindow(focusedIndex: focusedHistoryRailIndex)
     }
 
@@ -305,14 +319,18 @@ struct HistoryWindowView: View {
     }
 
     private var historyRailViewportContext: HistoryRailViewportContext {
-        RenderWindowCoordinator.viewportContext(
+        let visibleCount = viewportStore.visibleRect.width > 0
+            ? Int(ceil(viewportStore.visibleRect.width / itemStride))
+            : 8
+        let dynamicLimit = min(24, max(historyRailRenderedItemLimit, visibleCount + 8))
+        return RenderWindowCoordinator.viewportContext(
             itemCount: renderedItems.count,
             visibleRect: viewportStore.visibleRect,
             hasReliableVisibleRect: HistoryScrollCoordinator.shared.hasBoundScrollView,
             itemStride: itemStride,
             horizontalContentPadding: horizontalContentPadding,
             bufferItemCount: historyRailWindowBufferItemCount,
-            renderedItemLimit: historyRailRenderedItemLimit,
+            renderedItemLimit: dynamicLimit,
             edgeBufferItemCount: 3,
             mode: viewportStore.mode
         )
@@ -469,21 +487,6 @@ struct HistoryWindowView: View {
         }
     }
 
-    private func scheduleCardViewportFramesUpdate(_ frames: [HistoryPreviewItem.ID: CGRect]) {
-        let backingScaleFactor = hostWindow?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
-        DispatchQueue.main.async { [self] in
-            guard HistoryCardGeometryCollectionPolicy.shouldPublish(
-                current: viewportState.cardViewportFrames,
-                incoming: frames,
-                backingScaleFactor: backingScaleFactor
-            ) else {
-                return
-            }
-            viewportState.cardViewportFrames = frames
-            followPreviewForCurrentScroll()
-        }
-    }
-
     var body: some View {
         ZStack {
             AdaptiveGlassPanelBackground(plan: panelGlassPlan)
@@ -517,8 +520,7 @@ struct HistoryWindowView: View {
                         pinnedSystemGroupColor: systemGroupColor(.pinned)
                     )
                 } else {
-                    ScrollViewReader { proxy in
-                        historyRail
+                    historyRail
                         .background(
                             GeometryReader { proxy in
                                 Color.clear
@@ -565,11 +567,6 @@ struct HistoryWindowView: View {
                                 }
                             }
                         }
-                        .background(HorizontalScrollWheelRedirector(
-                            scope: .cardRail,
-                            isEnabled: inputState.isWindowVisible
-                        ))
-                    }
                 }
             }
             .padding(.top, HistoryWindowPanelMetrics.topPadding)
@@ -627,12 +624,12 @@ struct HistoryWindowView: View {
                 for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification
             )
         ) { _ in
+            cachedReduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            cachedReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            cachedIncreaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
             glassEnvironmentRevision &+= 1
         }
         .coordinateSpace(name: "historyWindow")
-        .onPreferenceChange(CardViewportFramePreferenceKey.self) { frames in
-            scheduleCardViewportFramesUpdate(frames)
-        }
         .onChange(of: viewportState.searchControlScreenFrame) { _ in
             refreshSearchInteractionScreenFrames()
         }
@@ -662,13 +659,15 @@ struct HistoryWindowView: View {
             latestFocusRetryTask?.cancel()
             pendingKeyboardFocusClearTask?.cancel()
             hiddenResourceCheckpointTask?.cancel()
-            cardInteractionState.clearTransientState()
+            cardInteractionStore.clearTransientState()
             focusState.pendingDefaultFocusOnShow = false
             HistoryScrollCoordinator.shared.onOffsetChange = nil
             HistoryScrollCoordinator.shared.onUserScroll = nil
         }
         .onChange(of: store.items) { newItems in
-            if noteStoreItemMembership(newItems) {
+            let hasDeferredHiddenLatestFocus = !inputState.isWindowVisibleSnapshot && store.latestItemFocusRequest != nil
+            if noteStoreItemMembership(newItems),
+               !hasDeferredHiddenLatestFocus {
                 prepareListNavigationResetToFirst()
             }
             schedulePreviewItemsRebuild(from: newItems)
@@ -722,9 +721,10 @@ struct HistoryWindowView: View {
             scheduleSearchUpdate(immediate: true)
         }
         .onChange(of: searchUIState.text) { _ in
-            searchUIState.selectedTokenKind = nil
-            isSearchTextDrivenUpdate = true
-            scheduleSearchUpdate(debounceNanoseconds: isSearchTextComposing ? 300_000_000 : 200_000_000)
+            if searchUIState.selectedTokenKind != nil {
+                searchUIState.selectedTokenKind = nil
+            }
+            scheduleSearchUpdate(debounceNanoseconds: isSearchTextComposing ? 300_000_000 : 180_000_000)
         }
         .onChange(of: isSearchTextComposing) { isComposing in
             if !isComposing {
@@ -801,11 +801,6 @@ struct HistoryWindowView: View {
         .onChange(of: selectedItemID) { _ in
             rememberSelectedItem()
         }
-        .onChange(of: historyRailVisibleWindow) { _ in
-            let visibleIDs = Set(renderedWindowItems.map(\.id))
-            viewportState.cardViewportFrames = viewportState.cardViewportFrames.filter { visibleIDs.contains($0.key) }
-            schedulePreheatVisibleAssets()
-        }
         .onChange(of: isSearchFocused) { isFocused in
             inputState.setTextInputFocused(isFocused)
         }
@@ -862,12 +857,10 @@ struct HistoryWindowView: View {
             if let presentationRequest = inputState.presentationRequest {
                 applyPresentationRequest(presentationRequest)
             }
-            HistoryScrollCoordinator.shared.onOffsetChange = { _ in
-                Task { @MainActor in
-                    updateCardRailVisibleRect()
-                    requestNextHistoryPageIfNeeded()
-                    followPreviewForCurrentScroll()
-                }
+            HistoryScrollCoordinator.shared.onOffsetChange = { targetOffset in
+                updateCardRailVisibleRect(preferredOffsetX: targetOffset)
+                requestNextHistoryPageIfNeeded()
+                followPreviewForCurrentScroll()
             }
             HistoryScrollCoordinator.shared.onUserScroll = {
                 Task { @MainActor in
@@ -880,12 +873,40 @@ struct HistoryWindowView: View {
         }
     }
 
+    func registerRailAnchorProvider(_ provider: any HistoryCardRailAnchorProvider) {
+        railAnchorProviderBox.provider = provider
+    }
+
+    func handleCardRailScrollViewBound() {
+        updateCardRailVisibleRect()
+        requestNextHistoryPageIfNeeded()
+    }
+
+    func handleHistoryRailVisibleRangeChanged(_ range: Range<Int>) {
+        updateCardRailVisibleRect()
+        let bufferedLower = max(0, range.lowerBound - historyRailWindowBufferItemCount)
+        let bufferedUpper = min(renderedItems.count, range.upperBound + historyRailWindowBufferItemCount)
+        let bufferedWindow = bufferedLower..<bufferedUpper
+        if previewItemsState.isUsingUnfilteredResult {
+            store.loadMoreItemsIfNeeded(visibleUpperBound: bufferedWindow.upperBound, preloadMargin: 20)
+        } else {
+            loadMoreSearchResultsIfNeeded(visibleUpperBound: bufferedWindow.upperBound)
+        }
+        guard !isSearchActive else {
+            return
+        }
+        assetPreheater.schedule(
+            items: filteredItems,
+            visibleWindow: bufferedWindow
+        )
+    }
+
     func setCardHover(_ id: HistoryPreviewItem.ID, isHovered: Bool) {
-        cardInteractionState.setHover(id, isHovered: isHovered)
+        cardInteractionStore.setHover(id, isHovered: isHovered)
     }
 
     func setCardPress(_ id: HistoryPreviewItem.ID, isPressed: Bool) {
-        cardInteractionState.setPress(id, isPressed: isPressed)
+        cardInteractionStore.setPress(id, isPressed: isPressed)
     }
 
     private func playEntranceAnimationSoon(for id: ClipboardItem.ID) {
@@ -893,23 +914,24 @@ struct HistoryWindowView: View {
     }
 
     private func playEntranceAnimation(for id: ClipboardItem.ID) {
-        cardInteractionState.startEntranceAnimation(for: id, startTime: Date().timeIntervalSinceReferenceDate)
-        cardInteractionState.entranceSheenClearTask = Task { @MainActor in
+        let interactionStore = cardInteractionStore
+        interactionStore.startEntranceAnimation(for: id, startTime: Date().timeIntervalSinceReferenceDate)
+        interactionStore.entranceSheenClearTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(latestItemEntranceSheenDuration * 1_000_000_000))
             guard !Task.isCancelled else {
                 return
             }
 
-            cardInteractionState.finishEntranceSheen(for: id)
+            interactionStore.finishEntranceSheen(for: id)
         }
-        cardInteractionState.enteringItemClearTask = Task { @MainActor in
+        interactionStore.enteringItemClearTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(latestItemEntranceDuration * 1_000_000_000))
             guard !Task.isCancelled else {
                 return
             }
 
             withAnimation(.easeOut(duration: 0.20)) {
-                cardInteractionState.finishEntering(for: id)
+                interactionStore.finishEntering(for: id)
             }
         }
     }
@@ -930,12 +952,12 @@ struct HistoryWindowView: View {
             .foregroundStyle(isSelected ? Color.white : toolbarPrimaryForeground)
             .padding(.horizontal, isSearchControlExpanded ? 8 : 10)
             .frame(height: 28)
-            .background(
-                isSelected
-                    ? selectedGroupFill(allHistoryGroupColor)
-                    : Color.white.opacity(toolbarGlassControlStyle.idleFillOpacity)
+            .historyToolbarGlassControl(
+                plan: controlsGlassPlan,
+                isSelected: isSelected,
+                tintColor: selectedGroupFill(allHistoryGroupColor),
+                idleFillOpacity: toolbarGlassControlStyle.idleFillOpacity
             )
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -962,8 +984,12 @@ struct HistoryWindowView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Color.white.opacity(toolbarGlassControlStyle.idleFillOpacity))
-            .clipShape(Capsule())
+            .historyToolbarGlassControl(
+                plan: controlsGlassPlan,
+                isSelected: false,
+                idleFillOpacity: toolbarGlassControlStyle.idleFillOpacity,
+                fallbackCornerRadius: 14
+            )
         }
         .buttonStyle(.plain)
         .foregroundStyle(toolbarPrimaryForeground)
@@ -987,8 +1013,11 @@ struct HistoryWindowView: View {
             Image(systemName: "plus")
                 .font(.system(size: 12, weight: .bold))
                 .frame(width: 28, height: 28)
-                .background(Color.white.opacity(toolbarGlassControlStyle.idleFillOpacity))
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .historyToolbarGlassControl(
+                    plan: controlsGlassPlan,
+                    isSelected: false,
+                    idleFillOpacity: toolbarGlassControlStyle.idleFillOpacity
+                )
         }
         .buttonStyle(.plain)
         .foregroundStyle(Color(red: 0.18, green: 0.55, blue: 1.0).opacity(0.70 + glassEnvironment.toolbarTextContrast * 0.30))
@@ -1014,12 +1043,12 @@ struct HistoryWindowView: View {
             .foregroundStyle(isSelected ? Color.white : toolbarPrimaryForeground)
             .padding(.horizontal, isSearchControlExpanded ? 8 : 10)
             .frame(height: 28)
-            .background(
-                isSelected
-                    ? selectedGroupFill(color)
-                    : Color.white.opacity(toolbarGlassControlStyle.idleFillOpacity)
+            .historyToolbarGlassControl(
+                plan: controlsGlassPlan,
+                isSelected: isSelected,
+                tintColor: selectedGroupFill(color),
+                idleFillOpacity: toolbarGlassControlStyle.idleFillOpacity
             )
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -1279,12 +1308,12 @@ struct HistoryWindowView: View {
                     .foregroundStyle(isSelected ? Color.white : toolbarPrimaryForeground)
                     .padding(.horizontal, compact ? 8 : 10)
                     .frame(height: 28)
-                    .background(
-                        isSelected
-                            ? selectedGroupFill(Color.clipeaseHex(group.colorHex))
-                            : Color.white.opacity(toolbarGlassControlStyle.idleFillOpacity)
+                    .historyToolbarGlassControl(
+                        plan: controlsGlassPlan,
+                        isSelected: isSelected,
+                        tintColor: selectedGroupFill(Color.clipeaseHex(group.colorHex)),
+                        idleFillOpacity: toolbarGlassControlStyle.idleFillOpacity
                     )
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
@@ -2583,8 +2612,10 @@ struct HistoryWindowView: View {
     }
 
     func cardViewportFrame(for id: HistoryPreviewItem.ID) -> CGRect? {
-        HistoryPreviewFramePolicy.viewportFrame(
-            measuredFrame: viewportState.cardViewportFrames[id],
+        let measuredFrame = railAnchorProviderBox.provider?.cardViewportFrameInWindow(for: id)
+            ?? viewportState.cardViewportFrames[id]
+        return HistoryPreviewFramePolicy.viewportFrame(
+            measuredFrame: measuredFrame,
             documentFrame: cardDocumentFrame(for: id),
             currentOffset: HistoryScrollCoordinator.shared.currentOffset,
             cardRailTopInWindow: viewportState.cardRailTopInWindow,
@@ -2690,9 +2721,14 @@ struct HistoryWindowView: View {
         onClosePreview()
     }
 
-    func updateCardRailVisibleRect() {
-        guard let visibleRect = HistoryScrollCoordinator.shared.visibleDocumentRect else {
+    func updateCardRailVisibleRect(preferredOffsetX: CGFloat? = nil) {
+        guard var visibleRect = HistoryScrollCoordinator.shared.visibleDocumentRect else {
             return
+        }
+
+        if let preferredOffsetX,
+           abs(preferredOffsetX - visibleRect.minX) > 0.5 {
+            visibleRect.origin.x = max(0, preferredOffsetX)
         }
 
         if viewportStore.updateVisibleRectIfNeeded(visibleRect, itemStride: itemStride) {
@@ -2895,32 +2931,11 @@ struct HistoryWindowView: View {
 
     private func updateSearchFieldPresentation(isVisible: Bool) {
         searchVisibilityTask?.cancel()
-
-        if isVisible {
-            searchUIState.isFieldLayoutVisible = true
-            searchUIState.isFieldVisualVisible = false
-            searchVisibilityTask = Task { @MainActor in
-                await Task.yield()
-                guard !Task.isCancelled else {
-                    return
-                }
-                withAnimation(.easeInOut(duration: 0.34)) {
-                    searchUIState.isFieldVisualVisible = true
-                }
-                searchVisibilityTask = nil
-            }
-        } else {
-            withAnimation(.easeInOut(duration: 0.28)) {
-                searchUIState.isFieldVisualVisible = false
-            }
-            searchVisibilityTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 280_000_000)
-                guard !Task.isCancelled else {
-                    return
-                }
-                searchUIState.isFieldLayoutVisible = false
-                searchVisibilityTask = nil
-            }
+        searchVisibilityTask = nil
+        let duration = cachedReduceMotion ? 0.12 : 0.22
+        withAnimation(.easeInOut(duration: duration)) {
+            searchUIState.isFieldLayoutVisible = isVisible
+            searchUIState.isFieldVisualVisible = isVisible
         }
     }
 
@@ -2997,6 +3012,9 @@ struct HistoryWindowView: View {
         )
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 20_000_000)
+            guard searchUIState.isVisible else {
+                return
+            }
             focusSearchField()
         }
     }
@@ -3203,6 +3221,7 @@ struct HistoryWindowView: View {
                     ) else {
                         return
                     }
+                    previewItemsState.appliedPreviewItemsMutationGeneration = sourceGeneration
                     PerformanceDiagnosticsService.shared.record(
                         "preview.rebuild.skip",
                         category: "history",
@@ -3577,12 +3596,11 @@ struct HistoryWindowView: View {
                         "trigger": request.trigger
                     ]
                 )
-                PerformanceDiagnosticsService.shared.recordResourceCheckpoint("search.apply.complete")
             }
         )
     }
 
-    private func loadMoreSearchResultsIfNeeded(visibleUpperBound: Int, preloadMargin: Int = 12) {
+    private func loadMoreSearchResultsIfNeeded(visibleUpperBound: Int, preloadMargin: Int = 20) {
         let searchStore = store
         searchCoordinator.loadMoreIfNeeded(
             visibleUpperBound: visibleUpperBound,
@@ -3652,7 +3670,9 @@ struct HistoryWindowView: View {
             width: measuredVisibleRect?.width ?? viewportStore.visibleRect.width,
             height: measuredVisibleRect?.height ?? viewportStore.visibleRect.height
         )
-        HistoryScrollCoordinator.shared.scrollToOffset(0, animated: false)
+        if abs(HistoryScrollCoordinator.shared.currentOffset) > 0.5 {
+            HistoryScrollCoordinator.shared.scrollToOffset(0, animated: false)
+        }
         Task { @MainActor in
             await Task.yield()
             if viewportStore.mode == .firstPage {
@@ -3881,7 +3901,10 @@ struct HistoryWindowView: View {
         if plan.resetsScope {
             suppressNextGroupNavigationReset = groupUIState.selectedGroup != .all
             resetFiltersForLatestItemFocus()
-            HistoryScrollCoordinator.shared.setScope(HistoryGroupSelection.all.storageValue)
+            HistoryScrollCoordinator.shared.setScope(
+                HistoryGroupSelection.all.storageValue,
+                restoreOffset: false
+            )
         }
         selectedItemID = plan.selectedID
 
@@ -3903,7 +3926,9 @@ struct HistoryWindowView: View {
     private func applyViewportIntent(_ viewport: HistoryViewportIntent) {
         switch viewport {
         case .first:
+            if abs(HistoryScrollCoordinator.shared.currentOffset) > 0.5 {
             HistoryScrollCoordinator.shared.scrollToOffset(0, animated: false)
+        }
         case .restore:
             HistoryScrollCoordinator.shared.restoreSavedOffset()
         case .item(let itemID, let animated):
@@ -3918,7 +3943,7 @@ struct HistoryWindowView: View {
                     width: viewportStore.visibleRect.width,
                     height: viewportStore.visibleRect.height
                 )
-                HistoryScrollCoordinator.shared.queuePendingOffset(offset)
+                HistoryScrollCoordinator.shared.snapOffsetIfBound(offset)
             }
         }
     }
@@ -4031,7 +4056,9 @@ struct HistoryWindowView: View {
         }
 
         selectedItemID = targetID
-        HistoryScrollCoordinator.shared.scrollToOffset(0, animated: false)
+        if abs(HistoryScrollCoordinator.shared.currentOffset) > 0.5 {
+            HistoryScrollCoordinator.shared.scrollToOffset(0, animated: false)
+        }
         focusState.pendingDefaultFocusOnShow = false
     }
 
@@ -4198,6 +4225,10 @@ struct HistoryWindowView: View {
     }
 
     private func restoreRememberedViewportIfNeeded() {
+        if let pendingPresentation = inputState.presentationRequest,
+           lastAppliedPresentationRequestID != pendingPresentation.id {
+            return
+        }
         guard hasUserCardNavigation,
               let rememberedID = rememberedSelectedItemUUID(),
               HistoryRememberedViewportRestorePolicy.canRestore(
@@ -4247,7 +4278,9 @@ struct HistoryWindowView: View {
         focusState.pendingDefaultFocusOnShow = true
         viewportState.didRestoreRememberedViewport = true
         HistoryScrollCoordinator.shared.discardSavedOffset(for: groupUIState.selectedGroup.storageValue)
-        HistoryScrollCoordinator.shared.scrollToOffset(0, animated: false)
+        if abs(HistoryScrollCoordinator.shared.currentOffset) > 0.5 {
+            HistoryScrollCoordinator.shared.scrollToOffset(0, animated: false)
+        }
         viewportStore.mode = .automatic
         viewportStore.visibleRect = CGRect(
             x: 0,
@@ -4666,6 +4699,7 @@ final class HistoryScrollCoordinator {
     private var observedClipView: NSClipView?
     private var boundsObserver: ClipViewBoundsObserver?
     private var isProgrammaticScroll = false
+    private var animatedScrollGeneration: UInt64 = 0
     private var lastOffsetNotificationTime: CFTimeInterval = 0
     private var pendingOffsetNotificationTask: Task<Void, Never>?
     private var needsRestoreOnNextBinding = false
@@ -4688,12 +4722,14 @@ final class HistoryScrollCoordinator {
         applyPendingBindingScrollIfNeeded()
     }
 
-    func setScope(_ scope: String) {
-        if let scrollView {
+    func setScope(_ scope: String, restoreOffset: Bool = true) {
+        if let scrollView, currentScope != scope {
             saveOffset(scrollView.contentView.bounds.minX)
         }
         currentScope = scope
-        restoreSavedOffset()
+        if restoreOffset {
+            restoreSavedOffset()
+        }
     }
 
     func restoreSavedOffset() {
@@ -4817,6 +4853,37 @@ final class HistoryScrollCoordinator {
         needsRestoreOnNextBinding = false
     }
 
+    func snapOffsetIfBound(_ offsetX: CGFloat, forScope targetScope: String? = nil) {
+        let clampedTarget = max(0, offsetX)
+        coalescedScrollTask?.cancel()
+        coalescedScrollRequest = nil
+        animatedScrollGeneration &+= 1
+        if let targetScope, currentScope != targetScope {
+            if let scrollView {
+                saveOffset(scrollView.contentView.bounds.minX)
+            }
+            currentScope = targetScope
+        }
+        guard let scrollView else {
+            queuePendingOffset(clampedTarget)
+            return
+        }
+
+        pendingOffsetForNextBinding = nil
+        needsRestoreOnNextBinding = false
+        let clipView = scrollView.contentView
+        let documentWidth = scrollView.documentView?.bounds.width ?? 0
+        if documentWidth <= 0.5 {
+            forceLayout()
+        }
+        scrollToClampedOffset(
+            clampedTarget,
+            in: scrollView,
+            clipView: clipView,
+            animated: false
+        )
+    }
+
     var hasPendingExplicitOffset: Bool {
         pendingOffsetForNextBinding != nil
     }
@@ -4831,6 +4898,16 @@ final class HistoryScrollCoordinator {
         }
 
         return scrollView.contentView.bounds
+    }
+
+    func isBound(to candidate: NSScrollView) -> Bool {
+        scrollView === candidate
+    }
+
+    func detachScrollView() {
+        scrollView = nil
+        observedClipView = nil
+        boundsObserver = nil
     }
 
     var hasBoundScrollView: Bool {
@@ -4880,7 +4957,9 @@ final class HistoryScrollCoordinator {
             return
         }
 
-        forceLayout()
+        if (scrollView.documentView?.bounds.width ?? 0) <= 0.5 {
+            forceLayout()
+        }
         pendingOffsetForNextBinding = nil
         needsRestoreOnNextBinding = false
         let clipView = scrollView.contentView
@@ -4929,6 +5008,11 @@ final class HistoryScrollCoordinator {
         }
 
         if animated {
+            animatedScrollGeneration &+= 1
+            let generation = animatedScrollGeneration
+            if abs(nextX - clipView.bounds.minX) <= HistoryWindowPanelMetrics.itemStride * 3 {
+                onOffsetChange?(nextX)
+            }
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.26
                 context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
@@ -4939,6 +5023,9 @@ final class HistoryScrollCoordinator {
                 clipView.animator().setBoundsOrigin(NSPoint(x: nextX, y: clipView.bounds.minY))
             } completionHandler: {
                 MainActor.assumeIsolated {
+                    guard self.animatedScrollGeneration == generation else {
+                        return
+                    }
                     scrollView.reflectScrolledClipView(clipView)
                     self.saveOffset(preserveSavedOffset ?? nextX)
                     if suppressUserOffsetSave {
@@ -4957,6 +5044,12 @@ final class HistoryScrollCoordinator {
     }
 
     private func applyPendingBindingScrollIfNeeded() {
+        guard let scrollView,
+              let documentView = scrollView.documentView,
+              documentView.bounds.width > 0.5 else {
+            return
+        }
+
         if let pendingOffsetForNextBinding {
             self.pendingOffsetForNextBinding = nil
             performScrollToOffset(pendingOffsetForNextBinding, animated: false)

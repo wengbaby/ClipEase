@@ -5,28 +5,30 @@ struct HistoryCardEntranceSheen: View {
     let duration: CFTimeInterval
 
     var body: some View {
-        TimelineView(.animation) { timeline in
-            GeometryReader { proxy in
-                let width = max(proxy.size.width, 1)
-                let height = max(proxy.size.height, 1)
-                let progress = progress(at: timeline.date)
-                let sheenOpacity = opacity(for: progress)
-                let sheenTravelProgress = travelProgress(for: progress)
-                LinearGradient(
-                    colors: [
-                        .clear,
-                        .white.opacity(0),
-                        .white.opacity(0.52),
-                        .white.opacity(0),
-                        .clear
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .frame(width: width * 1.55, height: height * 1.28)
-                .rotationEffect(.degrees(-10))
-                .offset(x: -width * 0.78 + sheenTravelProgress * width * 1.7, y: -height * 0.14)
-                .opacity(sheenOpacity)
+        TimelineView(.animation(paused: startTime == nil)) { timeline in
+            let progress = progress(at: timeline.date)
+            if progress < 1 {
+                GeometryReader { proxy in
+                    let width = max(proxy.size.width, 1)
+                    let height = max(proxy.size.height, 1)
+                    let sheenOpacity = opacity(for: progress)
+                    let sheenTravelProgress = travelProgress(for: progress)
+                    LinearGradient(
+                        colors: [
+                            .clear,
+                            .white.opacity(0),
+                            .white.opacity(0.52),
+                            .white.opacity(0),
+                            .clear
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .frame(width: width * 1.55, height: height * 1.28)
+                    .rotationEffect(.degrees(-10))
+                    .offset(x: -width * 0.78 + sheenTravelProgress * width * 1.7, y: -height * 0.14)
+                    .opacity(sheenOpacity)
+                }
             }
         }
         .clipped()

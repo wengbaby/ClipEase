@@ -124,9 +124,17 @@ extension HistoryWindowView {
     func makePauseNSMenu() -> NSMenu {
         let menu = NSMenu()
 
-        HistoryMenuBuilder.addMenuItem(recordingController.pauseMenuPrimaryTitle(), to: menu) {
-            togglePauseFromMenu()
-        }
+        let primaryItem = NSMenuItem(title: recordingController.pauseMenuPrimaryTitle(), action: nil, keyEquivalent: "")
+        let primaryController = PauseMenuCountdownController(
+            item: primaryItem,
+            recordingController: recordingController,
+            action: { togglePauseFromMenu() }
+        )
+        primaryItem.target = primaryController
+        primaryItem.representedObject = primaryController
+        primaryItem.action = #selector(PauseMenuCountdownController.performAction)
+        menu.delegate = primaryController
+        menu.addItem(primaryItem)
         HistoryMenuBuilder.addMenuItem(L("暂停 15 分钟"), to: menu) {
             pauseRecording(for: 15 * 60, message: L("已暂停 15 分钟"))
         }
@@ -147,5 +155,73 @@ extension HistoryWindowView {
         }
 
         return menu
+    }
+}
+
+@MainActor
+final class PauseMenuCountdownController: NSObject, NSMenuDelegate {
+    private weak var item: NSMenuItem?
+    private weak var recordingController: RecordingController?
+    private let action: () -> Void
+    private var countdownTimer: Timer?
+
+    init(
+        item: NSMenuItem,
+        recordingController: RecordingController,
+        action: @escaping () -> Void
+    ) {
+        self.item = item
+        self.recordingController = recordingController
+        self.action = action
+        super.init()
+    }
+
+    @objc func performAction() {
+        action()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshCountdown()
+        startTimerIfNeeded()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        stopTimer()
+    }
+
+    private func startTimerIfNeeded() {
+        stopTimer()
+        guard let recordingController,
+              recordingController.isPaused,
+              recordingController.pauseEndsAt != nil else {
+            return
+        }
+        // RunLoop.common 确保 NSMenu 展开期间（eventTracking 模式）仍每秒触发。
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshCountdown()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        countdownTimer = timer
+    }
+
+    private func stopTimer() {
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+    }
+
+    private func refreshCountdown() {
+        guard let item, let recordingController else {
+            stopTimer()
+            return
+        }
+        let title = recordingController.pauseMenuPrimaryTitle()
+        if item.title != title {
+            item.title = title
+        }
+        if !recordingController.isPaused || recordingController.pauseEndsAt == nil {
+            stopTimer()
+        }
     }
 }

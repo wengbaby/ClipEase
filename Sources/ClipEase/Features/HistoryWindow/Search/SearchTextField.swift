@@ -102,12 +102,17 @@ struct SearchTextField: NSViewRepresentable {
            nsView.stringValue != text {
             nsView.stringValue = text
         }
-        nsView.placeholderString = hasSearchTokens ? nil : L("搜索")
+        let nextPlaceholder = hasSearchTokens ? nil : L("搜索")
+        if nsView.placeholderString != nextPlaceholder {
+            nsView.placeholderString = nextPlaceholder
+        }
 
         if nsView.font != font {
             nsView.font = font
         }
-        nsView.textColor = textColor
+        if nsView.textColor != textColor {
+            nsView.textColor = textColor
+        }
 
         if searchHasHandedOffFocusToCard {
             if nsView.window?.firstResponder === nsView.currentEditor() {
@@ -210,7 +215,10 @@ struct SearchTextField: NSViewRepresentable {
                 return
             }
 
-            parent.isComposing = (textField.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+            let nextComposing = (textField.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+            if parent.isComposing != nextComposing {
+                parent.isComposing = nextComposing
+            }
             let nextText = textField.stringValue
             textCommitTask?.cancel()
             textCommitTask = Task { @MainActor [weak self] in

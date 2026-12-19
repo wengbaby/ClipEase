@@ -18,7 +18,7 @@ enum SQLiteItemDAO {
         in database: SQLiteDatabase,
         whereSQL: String,
         values: [SQLiteValue],
-        orderSQL: String,
+        orderSQL: String?,
         limit: Int? = nil,
         offset: Int = 0
     ) throws -> [ClipboardItem] {
@@ -29,6 +29,7 @@ enum SQLiteItemDAO {
             queryValues.append(.int(max(0, limit)))
             queryValues.append(.int(max(0, offset)))
         }
+        let orderClause = orderSQL.map { "ORDER BY \($0)" } ?? ""
 
         let rows = try database.query(
             """
@@ -38,7 +39,7 @@ enum SQLiteItemDAO {
                 header_color, created_at, pinned_at, is_pinned, content_hash
             FROM clipboard_items
             WHERE \(whereSQL)
-            ORDER BY \(orderSQL)
+            \(orderClause)
             \(limitSQL)
             """,
             values: queryValues
@@ -77,7 +78,7 @@ enum SQLiteItemDAO {
             in: database,
             whereSQL: "clipboard_items.id IN (\(placeholders))",
             values: ids.map { .text($0.uuidString) },
-            orderSQL: orderSQL
+            orderSQL: nil
         )
         let orderByID = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, $0.offset) })
         return items.sorted {
