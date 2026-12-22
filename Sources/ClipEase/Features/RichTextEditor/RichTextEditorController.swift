@@ -240,6 +240,10 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
         requestCloseEditor()
     }
 
+    func cancelOperationForTesting() -> Bool {
+        textView(textView, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+    }
+
     func textDidChange(_ notification: Notification) {
         enforceDefaultTypingAttributes()
         updateColorLabels(from: textView.string)
@@ -268,7 +272,7 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
             return false
         }
 
-        panel.close()
+        requestCloseEditor()
         return true
     }
 
@@ -429,6 +433,7 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
 
     private func loadInitialContent() {
         guard case .edit(let item) = mode else {
+            captureBaselineContent()
             return
         }
 
@@ -656,11 +661,22 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
             updateTypingAttributes()
             return
         }
+        guard let textStorage = textView.textStorage else {
+            return
+        }
 
-        let mutableText = NSMutableAttributedString(attributedString: textView.attributedString())
-        transform(mutableText, range)
-        applyDefaultColorIfMissing(to: mutableText, range: range)
-        textView.textStorage?.setAttributedString(mutableText)
+        let updatedRange = NSMutableAttributedString(
+            attributedString: textStorage.attributedSubstring(from: range)
+        )
+        let localRange = NSRange(location: 0, length: updatedRange.length)
+        transform(updatedRange, localRange)
+        applyDefaultColorIfMissing(to: updatedRange, range: localRange)
+        if textView.shouldChangeText(in: range, replacementString: updatedRange.string) {
+            textStorage.beginEditing()
+            textStorage.replaceCharacters(in: range, with: updatedRange)
+            textStorage.endEditing()
+            textView.didChangeText()
+        }
         enforceDefaultTypingAttributes()
         textView.setSelectedRange(range)
         updateFooter()
@@ -788,25 +804,31 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
         textView.typingAttributes = normalizedTypingAttributes()
     }
 
-    private func normalizedTypingAttributes() -> [NSAttributedString.Key: Any] {
+    private func normalizedTypingAttributes(overrideStyle: Bool = false) -> [NSAttributedString.Key: Any] {
         var attributes = textView.typingAttributes
-        attributes[.foregroundColor] = NSColor.black
-        attributes[.font] = typingFont()
-        if isUnderlineActive {
-            attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
-        } else {
-            attributes.removeValue(forKey: .underlineStyle)
+        if attributes[.foregroundColor] == nil {
+            attributes[.foregroundColor] = NSColor.black
         }
-        if isStrikethroughActive {
-            attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
-        } else {
-            attributes.removeValue(forKey: .strikethroughStyle)
+        if overrideStyle || attributes[.font] == nil {
+            attributes[.font] = typingFont()
+        }
+        if overrideStyle {
+            if isUnderlineActive {
+                attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            } else {
+                attributes.removeValue(forKey: .underlineStyle)
+            }
+            if isStrikethroughActive {
+                attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+            } else {
+                attributes.removeValue(forKey: .strikethroughStyle)
+            }
         }
         return attributes
     }
 
     private func updateTypingAttributes() {
-        textView.typingAttributes = normalizedTypingAttributes()
+        textView.typingAttributes = normalizedTypingAttributes(overrideStyle: true)
         panel.makeFirstResponder(textView)
     }
 
@@ -1003,10 +1025,18 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
         }
 
         if case .edit(let item) = mode {
-            guard onSaveEdit?(item.id, plainText) != nil else {
+            guard canSave else {
+                showValidationError(L("无法读取原富文本，不能保存"))
+                return
+            }
+            guard let normalizedText = validatedEditText(for: item, plainText: plainText) else {
+                return
+            }
+            guard let savedItem = onSaveEdit?(item.id, normalizedText) else {
                 showValidationError(L("保存失败"))
                 return
             }
+            lastSavedItemForTesting = savedItem
             closeAfterSave()
             return
         }
@@ -1069,6 +1099,28 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
         }
     }
 
+    private func validatedEditText(for item: ClipboardItem, plainText: String) -> String? {
+        switch item.type {
+        case .text:
+            return plainText
+        case .link:
+            guard URLParser.url(from: plainText) != nil else {
+                showValidationError(L("请输入 http:// 或 https:// 链接"))
+                return nil
+            }
+            return plainText
+        case .color:
+            guard let hex = ColorParser.hexColor(from: plainText) else {
+                showValidationError(L("请输入有效 HEX 颜色"))
+                return nil
+            }
+            return hex
+        case .image, .file:
+            showValidationError(L("此类型暂不支持编辑"))
+            return nil
+        }
+    }
+
     private func commitEdit(item: ClipboardItem, plainText: String) {
         guard canSave else {
             showValidationError(L("无法读取原富文本，不能保存"))
@@ -1080,35 +1132,16 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
             return
         }
 
-        let normalizedText: String
-        switch item.type {
-        case .text:
-            normalizedText = plainText
-        case .link:
-            guard URLParser.url(from: plainText) != nil else {
-                showValidationError(L("请输入 http:// 或 https:// 链接"))
-                return
-            }
-            normalizedText = plainText
-        case .color:
-            guard let hex = ColorParser.hexColor(from: plainText) else {
-                showValidationError(L("请输入有效 HEX 颜色"))
-                return
-            }
-            normalizedText = hex
-        case .image:
-            showValidationError(L("此类型暂不支持编辑"))
-            return
-        case .file:
-            showValidationError(L("此类型暂不支持编辑"))
+        guard let normalizedText = validatedEditText(for: item, plainText: plainText) else {
             return
         }
 
-        guard onSaveEdit?(item.id, normalizedText) != nil else {
+        guard let savedItem = onSaveEdit?(item.id, normalizedText) else {
             showValidationError(L("保存失败"))
             return
         }
 
+        lastSavedItemForTesting = savedItem
         closeAfterSave()
     }
 

@@ -820,12 +820,23 @@ final class ClipboardMonitor {
         }
         let snapshot = pasteboardSnapshot(availableTypes: availableTypes, suppliedSnapshot: suppliedSnapshot)
         let typesLoadedAt = CFAbsoluteTimeGetCurrent()
-        guard !store.consumeSelfWrite(
-            changeCount: currentChangeCount,
-            payload: snapshot.selfWritePayload
-        ) else {
-            lastChangeCount = currentChangeCount
-            return nil
+        let isImageSnapshot: Bool
+        if case .image = snapshot {
+            isImageSnapshot = true
+        } else {
+            isImageSnapshot = false
+        }
+        // Image self-write tokens are resolved asynchronously in preparePayloadImport
+        // via consumeImageSelfWrite; consuming synchronously with payload == nil would
+        // prematurely evict the pending image token.
+        if !isImageSnapshot || snapshot.selfWritePayload != nil {
+            guard !store.consumeSelfWrite(
+                changeCount: currentChangeCount,
+                payload: snapshot.selfWritePayload
+            ) else {
+                lastChangeCount = currentChangeCount
+                return nil
+            }
         }
         guard shouldSuppressRecording?() != true else {
             lastChangeCount = currentChangeCount

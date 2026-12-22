@@ -212,6 +212,9 @@ final class ClipboardHistoryStore: ObservableObject {
     private var pagedLoadTask: Task<Void, Never>?
     private var pagedLoadGeneration: UInt64 = 0
     private var searchIndexWarmupTask: Task<Void, Never>?
+    private var ocrRecoveryTask: Task<Void, Never>?
+    private static let startupOCRRecoveryLimit = 20
+    private static let startupOCRRecoveryDelayNanoseconds: UInt64 = 1_200_000_000
     private var pendingAttachmentCleanup = ClipboardAttachmentCleanup.empty
     private var activeRetentionCutoff: Date?
     private var retentionRunSchedule = HistoryRetentionRunSchedule()
@@ -444,6 +447,7 @@ final class ClipboardHistoryStore: ObservableObject {
         itemsMutationGeneration = 1
         scheduleInitialBackgroundPageLoadIfNeeded()
         scheduleSearchIndexWarmup()
+        schedulePendingOCRRecoveryIfNeeded()
     }
 
     func addText(_ text: String, sourceApp: SourceAppInfo) {
@@ -656,13 +660,24 @@ final class ClipboardHistoryStore: ObservableObject {
         guard !references.isEmpty else {
             return
         }
-        let item = ClipboardItem.file(
+        var item = ClipboardItem.file(
             references: references,
             sourceApp: sourceApp
         )
+        var skippedOCRReason: ClipboardOCRSkipReason?
+        if item.ocrStatus == .pending,
+           let candidate = item.fileReferences.first(where: \.isOCRCandidate),
+           case .skipped(let reason) = Self.preflightPDFOCRDecision(at: URL(fileURLWithPath: candidate.path)) {
+            item.ocrStatus = .failed
+            skippedOCRReason = reason
+        }
 
         let insertedItem = upsertClipboardItem(item).item
-        enqueueOCRIfNeeded(for: insertedItem)
+        if let skippedOCRReason {
+            ocrOutcomeByItemID[insertedItem.id] = .skipped(skippedOCRReason)
+        } else {
+            enqueueOCRIfNeeded(for: insertedItem)
+        }
         playExternalCopyFeedbackIfNeeded(for: insertedItem)
     }
 
@@ -969,13 +984,23 @@ final class ClipboardHistoryStore: ObservableObject {
     }
 
     func importItems(_ importedItems: [ClipboardItem]) -> Int {
+        let validGroupIDs = Set(groups.map(\.id))
         let sanitizedItems = sanitizedImportedItems(importedItems)
-        let newItems = nonDuplicateItems(from: sanitizedItems)
+        let expiredIDs = Set(
+            HistoryRetentionService.expiredItems(
+                in: sanitizedItems,
+                policy: retentionPolicy,
+                validGroupIDs: validGroupIDs
+            ).map(\.id)
+        )
+        let nonExpiredItems = sanitizedItems.filter { !expiredIDs.contains($0.id) }
+        let newItems = nonDuplicateItems(from: nonExpiredItems)
 
         guard !newItems.isEmpty else {
             return 0
         }
 
+        pendingDeletedItemIDs.subtract(newItems.map(\.id))
         items.append(contentsOf: newItems)
         sortItems()
         pruneExpiredItems()
@@ -994,13 +1019,22 @@ final class ClipboardHistoryStore: ObservableObject {
         let sanitizedItems = importedItems.map { item in
             sanitizedBackupItem(item, groupIDMapping: groupIDMapping, validGroupIDs: validGroupIDs)
         }
+        let expiredIDs = Set(
+            HistoryRetentionService.expiredItems(
+                in: sanitizedItems,
+                policy: retentionPolicy,
+                validGroupIDs: validGroupIDs
+            ).map(\.id)
+        )
+        let nonExpiredItems = sanitizedItems.filter { !expiredIDs.contains($0.id) }
 
-        let newItems = nonDuplicateItems(from: sanitizedItems)
+        let newItems = nonDuplicateItems(from: nonExpiredItems)
 
         guard !newItems.isEmpty else {
             return 0
         }
 
+        pendingDeletedItemIDs.subtract(newItems.map(\.id))
         items.append(contentsOf: newItems)
         sortItems()
         pruneExpiredItems()
@@ -1835,6 +1869,101 @@ final class ClipboardHistoryStore: ObservableObject {
         ocrOutcomeByItemID[id]
     }
 
+    func retryOCR(for id: ClipboardItem.ID) {
+        guard let index = itemIndex(for: id) else {
+            return
+        }
+        let existing = items[index]
+        guard existing.type == .image
+            || (existing.type == .file && existing.fileReferences.contains(where: \.isOCRCandidate)) else {
+            return
+        }
+        if existing.type == .file,
+           let candidate = existing.fileReferences.first(where: \.isOCRCandidate),
+           case .skipped(let reason) = Self.preflightPDFOCRDecision(at: URL(fileURLWithPath: candidate.path)) {
+            items[index].ocrStatus = .failed
+            ocrOutcomeByItemID[id] = .skipped(reason)
+            persistItemMutation(items[index], fields: [.ocr])
+            return
+        }
+
+        items[index].ocrStatus = .pending
+        ocrOutcomeByItemID[id] = nil
+        let updatedItem = items[index]
+        persistItemMutation(updatedItem, fields: [.ocr])
+        enqueueOCRIfNeeded(for: updatedItem)
+    }
+
+    @discardableResult
+    func recoverStuckOCRItems(limit: Int = startupOCRRecoveryLimit) -> Int {
+        guard !isTerminationDrainSealed, limit > 0 else {
+            return 0
+        }
+        var recoveredCount = 0
+        for index in items.indices {
+            guard recoveredCount < limit else {
+                break
+            }
+            let current = items[index]
+            guard current.ocrStatus == .pending || current.ocrStatus == .processing else {
+                continue
+            }
+            guard current.type == .image
+                || (current.type == .file && current.fileReferences.contains(where: \.isOCRCandidate)) else {
+                continue
+            }
+            guard !ocrCoordinator.hasInFlightTask(for: current.id) else {
+                continue
+            }
+            if current.type == .file,
+               let candidate = current.fileReferences.first(where: \.isOCRCandidate),
+               case .skipped(let reason) = Self.preflightPDFOCRDecision(at: URL(fileURLWithPath: candidate.path)) {
+                items[index].ocrStatus = .failed
+                ocrOutcomeByItemID[current.id] = .skipped(reason)
+                persistItemMutation(items[index], fields: [.ocr])
+                continue
+            }
+            if current.ocrStatus == .processing {
+                items[index].ocrStatus = .pending
+                persistItemMutation(items[index], fields: [.ocr])
+            }
+            enqueueOCRIfNeeded(for: items[index])
+            recoveredCount += 1
+        }
+        return recoveredCount
+    }
+
+    private func schedulePendingOCRRecoveryIfNeeded() {
+        ocrRecoveryTask?.cancel()
+        ocrRecoveryTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: Self.startupOCRRecoveryDelayNanoseconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            self.recoverStuckOCRItems(limit: Self.startupOCRRecoveryLimit)
+        }
+    }
+
+    nonisolated static func preflightPDFOCRDecision(at url: URL) -> ClipboardOCRInputDecision {
+        guard let byteCount = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+            return .accepted
+        }
+        if byteCount > ClipboardOCRInputPolicy.maximumPDFBytes {
+            return .skipped(.pdfByteLimit)
+        }
+        guard let document = CGPDFDocument(url as CFURL) else {
+            return .accepted
+        }
+        return ClipboardOCRInputPolicy.pdfDecision(
+            byteCount: byteCount,
+            pageCount: document.numberOfPages
+        )
+    }
+
     private func enqueueOCRIfNeeded(for item: ClipboardItem) {
         guard item.ocrStatus == .pending else {
             return
@@ -1887,7 +2016,6 @@ final class ClipboardHistoryStore: ObservableObject {
             urls: result.urls,
             textRegions: result.textRegions
         )
-        sortItems()
         if let updatedItem = item(with: id) {
             persistItemMutation(updatedItem, fields: [.ocr])
         }
@@ -2692,7 +2820,11 @@ final class ClipboardHistoryStore: ObservableObject {
                 continue
             }
 
-            guard !knownNames.contains(normalizedName) else {
+            if knownNames.contains(normalizedName) {
+                if let existingGroup = groups.first(where: { GroupService.normalizedGroupName($0.name) == normalizedName })
+                    ?? groupsToAppend.first(where: { GroupService.normalizedGroupName($0.name) == normalizedName }) {
+                    mapping[importedGroup.id] = existingGroup.id
+                }
                 continue
             }
 

@@ -11,13 +11,20 @@ actor HistoryCardHighlightCache {
         let itemID: HistoryPreviewItem.ID
         let query: String
         let contentDigest: Data
+        let allowsPinyinFallback: Bool
 
-        init(itemID: HistoryPreviewItem.ID, query: String, contentDigest: Data) {
+        init(
+            itemID: HistoryPreviewItem.ID,
+            query: String,
+            contentDigest: Data,
+            allowsPinyinFallback: Bool = true
+        ) {
             self.itemID = itemID
             self.query = query
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
             self.contentDigest = contentDigest
+            self.allowsPinyinFallback = allowsPinyinFallback
         }
     }
 
@@ -69,7 +76,8 @@ actor HistoryCardHighlightCache {
         let ranges = try Self.scan(
             text: boundedText,
             query: key.query,
-            maximumMatchCount: maximumMatchCount
+            maximumMatchCount: maximumMatchCount,
+            allowsPinyinFallback: key.allowsPinyinFallback
         )
         try Task.checkCancellation()
         let entry = Entry(
@@ -103,7 +111,8 @@ actor HistoryCardHighlightCache {
     private static func scan(
         text: String,
         query: String,
-        maximumMatchCount: Int
+        maximumMatchCount: Int,
+        allowsPinyinFallback: Bool
     ) throws -> [HistoryCardHighlightRange] {
         try Task.checkCancellation()
         guard !query.isEmpty else {
@@ -111,6 +120,75 @@ actor HistoryCardHighlightCache {
         }
 
         let source = text as NSString
+        let wholeQueryRanges = try scanLiteral(
+            source: source,
+            needle: query,
+            maximumMatchCount: maximumMatchCount
+        )
+        if !wholeQueryRanges.isEmpty || !allowsPinyinFallback {
+            return wholeQueryRanges
+        }
+
+        try Task.checkCancellation()
+        let tokens = query
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+        var combined: [HistoryCardHighlightRange] = []
+        var unmatchedTokens: [String] = []
+
+        if tokens.count > 1 {
+            for token in tokens {
+                let remainingBudget = maximumMatchCount - combined.count
+                guard remainingBudget > 0 else {
+                    break
+                }
+                let tokenMatches = try scanLiteral(
+                    source: source,
+                    needle: token,
+                    maximumMatchCount: remainingBudget
+                )
+                if tokenMatches.isEmpty {
+                    unmatchedTokens.append(token)
+                } else {
+                    combined.append(contentsOf: tokenMatches)
+                }
+            }
+        } else {
+            unmatchedTokens = tokens
+        }
+
+        if !unmatchedTokens.isEmpty, combined.count < maximumMatchCount {
+            try Task.checkCancellation()
+            let pinyinRanges = PinyinNormalizer.highlightRanges(
+                in: text,
+                queryTokens: unmatchedTokens,
+                maxScanLength: PinyinNormalizer.defaultMaxHighlightScanLength
+            )
+            for range in pinyinRanges {
+                guard combined.count < maximumMatchCount else {
+                    break
+                }
+                let nsRange = NSRange(range, in: text)
+                guard nsRange.location != NSNotFound, nsRange.length > 0 else {
+                    continue
+                }
+                combined.append(
+                    HistoryCardHighlightRange(
+                        location: nsRange.location,
+                        length: nsRange.length
+                    )
+                )
+            }
+        }
+
+        return mergeRanges(combined)
+    }
+
+    private static func scanLiteral(
+        source: NSString,
+        needle: String,
+        maximumMatchCount: Int
+    ) throws -> [HistoryCardHighlightRange] {
         var searchRange = NSRange(location: 0, length: source.length)
         var ranges: [HistoryCardHighlightRange] = []
         while searchRange.length > 0, ranges.count < maximumMatchCount {
@@ -118,7 +196,7 @@ actor HistoryCardHighlightCache {
                 try Task.checkCancellation()
             }
             let matchRange = source.range(
-                of: query,
+                of: needle,
                 options: [.caseInsensitive, .diacriticInsensitive],
                 range: searchRange
             )
@@ -139,6 +217,36 @@ actor HistoryCardHighlightCache {
             )
         }
         return ranges
+    }
+
+    private static func mergeRanges(
+        _ ranges: [HistoryCardHighlightRange]
+    ) -> [HistoryCardHighlightRange] {
+        guard ranges.count > 1 else {
+            return ranges
+        }
+        let sorted = ranges.sorted { lhs, rhs in
+            if lhs.location != rhs.location {
+                return lhs.location < rhs.location
+            }
+            return lhs.length < rhs.length
+        }
+        var merged: [HistoryCardHighlightRange] = [sorted[0]]
+        for range in sorted.dropFirst() {
+            let lastIndex = merged.count - 1
+            let last = merged[lastIndex]
+            let lastEnd = last.location + last.length
+            let rangeEnd = range.location + range.length
+            if range.location <= lastEnd {
+                merged[lastIndex] = HistoryCardHighlightRange(
+                    location: last.location,
+                    length: max(lastEnd, rangeEnd) - last.location
+                )
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
     }
 
     private func trimIfNeeded() {

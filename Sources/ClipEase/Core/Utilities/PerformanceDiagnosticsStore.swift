@@ -128,63 +128,92 @@ struct PerformanceDiagnosticsStore {
             "DELETE FROM performance_events WHERE timestamp < ?",
             values: [.double(cutoff.timeIntervalSince1970)]
         )
+        var didDeleteRows = try database.queryInt("SELECT changes()") > 0
 
-        while try totalPayloadBytes(in: database) > policy.maxBytes {
-            let deleted = try database.queryInt(
-                """
-                SELECT COUNT(*)
-                FROM performance_events
-                WHERE rowid = (
-                    SELECT rowid
-                    FROM performance_events
-                    ORDER BY timestamp ASC, rowid ASC
-                    LIMIT 1
-                )
-                """
-            )
-            guard deleted > 0 else {
-                break
+        let rows = try database.query(
+            """
+            SELECT id, payload_bytes
+            FROM performance_events
+            ORDER BY timestamp ASC, rowid ASC
+            """
+        )
+        var remainingBytes = rows.reduce(0) { $0 + $1.requiredInt("payload_bytes") }
+        var idsToDelete: [String] = []
+        var deleteCursor = 0
+        while deleteCursor < rows.count, remainingBytes > policy.maxBytes {
+            idsToDelete.append(rows[deleteCursor].requiredText("id"))
+            remainingBytes -= rows[deleteCursor].requiredInt("payload_bytes")
+            deleteCursor += 1
+        }
+        if !idsToDelete.isEmpty {
+            try deleteEvents(withIDs: idsToDelete, in: database)
+            didDeleteRows = true
+        }
+
+        if policy.maxBytes >= PerformanceDiagnosticsRetentionPolicy.bytesPerMiB,
+           physicalFootprintBytes > policy.maxBytes {
+            let excessBytes = physicalFootprintBytes - policy.maxBytes
+            var physicalIDsToDelete: [String] = []
+            var reclaimedPayloadBytes = 0
+            while deleteCursor < rows.count, reclaimedPayloadBytes < excessBytes {
+                physicalIDsToDelete.append(rows[deleteCursor].requiredText("id"))
+                reclaimedPayloadBytes += rows[deleteCursor].requiredInt("payload_bytes")
+                deleteCursor += 1
             }
+            if physicalIDsToDelete.isEmpty, deleteCursor < rows.count {
+                let fallbackCount = min(32, rows.count - deleteCursor)
+                for index in deleteCursor..<(deleteCursor + fallbackCount) {
+                    physicalIDsToDelete.append(rows[index].requiredText("id"))
+                }
+                deleteCursor += fallbackCount
+            }
+            if !physicalIDsToDelete.isEmpty {
+                try deleteEvents(withIDs: physicalIDsToDelete, in: database)
+                didDeleteRows = true
+            }
+        }
 
-            try database.execute(
-                """
-                DELETE FROM performance_events
-                WHERE rowid = (
-                    SELECT rowid
-                    FROM performance_events
-                    ORDER BY timestamp ASC, rowid ASC
-                    LIMIT 1
-                )
-                """
-            )
+        guard didDeleteRows else {
+            return
         }
         try database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         try database.execute("VACUUM")
         try database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        if policy.maxBytes >= PerformanceDiagnosticsRetentionPolicy.bytesPerMiB {
-            while physicalFootprintBytes > policy.maxBytes {
-                let rowCount = try database.queryInt(
-                    "SELECT COUNT(*) FROM performance_events"
-                )
-                guard rowCount > 0 else {
-                    break
-                }
 
-                try database.execute(
-                    """
-                    DELETE FROM performance_events
-                    WHERE rowid IN (
-                        SELECT rowid
-                        FROM performance_events
-                        ORDER BY timestamp ASC, rowid ASC
-                        LIMIT 32
-                    )
-                    """
-                )
+        // In rare cases SQLite page/WAL overhead can keep the file just over maxBytes
+        // after one pass; trim one extra batch and vacuum at most once more.
+        if policy.maxBytes >= PerformanceDiagnosticsRetentionPolicy.bytesPerMiB,
+           physicalFootprintBytes > policy.maxBytes,
+           deleteCursor < rows.count {
+            let excessBytes = physicalFootprintBytes - policy.maxBytes
+            var extraIDs: [String] = []
+            var extraBytes = 0
+            while deleteCursor < rows.count, extraBytes < excessBytes {
+                extraIDs.append(rows[deleteCursor].requiredText("id"))
+                extraBytes += rows[deleteCursor].requiredInt("payload_bytes")
+                deleteCursor += 1
+            }
+            if !extraIDs.isEmpty {
+                try deleteEvents(withIDs: extraIDs, in: database)
                 try database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 try database.execute("VACUUM")
                 try database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             }
+        }
+    }
+
+    private func deleteEvents(withIDs ids: [String], in database: SQLiteDatabase) throws {
+        let batchSize = 400
+        var offset = 0
+        while offset < ids.count {
+            let end = min(offset + batchSize, ids.count)
+            let batch = ids[offset..<end]
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            try database.execute(
+                "DELETE FROM performance_events WHERE id IN (\(placeholders))",
+                values: batch.map { .text($0) }
+            )
+            offset = end
         }
     }
 
@@ -237,9 +266,5 @@ struct PerformanceDiagnosticsStore {
             ON performance_events(timestamp)
             """
         )
-    }
-
-    private func totalPayloadBytes(in database: SQLiteDatabase) throws -> Int {
-        try database.queryInt("SELECT COALESCE(SUM(payload_bytes), 0) FROM performance_events")
     }
 }

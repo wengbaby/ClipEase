@@ -171,6 +171,7 @@ final class HistoryCardCollectionViewController: NSViewController, NSCollectionV
             snapshot.appendSections([0])
             snapshot.appendItems(currentItemIDs, toSection: 0)
             dataSource?.apply(snapshot, animatingDifferences: false)
+            collectionView.layoutSubtreeIfNeeded()
             scrollView.layoutSubtreeIfNeeded()
         }
 

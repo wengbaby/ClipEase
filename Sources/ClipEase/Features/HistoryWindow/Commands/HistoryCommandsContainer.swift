@@ -433,6 +433,33 @@ extension HistoryWindowView {
         closeAfterContextMenuCommand()
     }
 
+    func copyOCRText(_ id: ClipboardItem.ID?) {
+        guard let item = displayedSourceItem(with: id) else {
+            showStatus(L("未找到识别文字"))
+            return
+        }
+        let text = item.ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            showStatus(L("未找到识别文字"))
+            return
+        }
+        guard case .copied = pasteExecutor.copyTextToPasteboard(text) else {
+            showStatus(L("无法写入剪贴板"))
+            return
+        }
+        ClipEaseSoundPlayer.shared.playCopyFeedback()
+        showStatus(L("已复制识别文字"))
+        closeAfterContextMenuCommand()
+    }
+
+    func retryOCR(_ id: ClipboardItem.ID?) {
+        guard let id else {
+            return
+        }
+        store.retryOCR(for: id)
+        showStatus(L("已重新加入识别队列"))
+    }
+
     func copyFilePaths(_ id: ClipboardItem.ID?) {
         guard let item = displayedSourceItem(with: id),
               item.type == .file else {

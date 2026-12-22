@@ -74,23 +74,29 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             countdownTimer = nil
             return
         }
-        countdownTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshLiveMenuCountdown()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        countdownTimer = timer
     }
 
     private func refreshLiveMenuCountdown() {
         guard let liveMenu,
-              let firstItem = liveMenu.items.first else {
+              let pausePrimaryItem = liveMenu.items
+                .first(where: { $0.title == L("暂停 轻贴") })?
+                .submenu?
+                .items
+                .first else {
             return
         }
         let title = recordingController.pauseMenuPrimaryTitle()
-        guard firstItem.title != title else {
+        guard pausePrimaryItem.title != title else {
             return
         }
-        firstItem.title = title
+        pausePrimaryItem.title = title
     }
 
     func menuDidClose(_ menu: NSMenu) {

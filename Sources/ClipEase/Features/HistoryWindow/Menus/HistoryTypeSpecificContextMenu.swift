@@ -15,6 +15,16 @@ struct HistoryTypeSpecificContextMenu: View {
     let onCopyFile: (ClipboardItem.ID?) -> Void
     let onCopyFilePaths: (ClipboardItem.ID?) -> Void
     let onRevealFilesInFinder: (ClipboardItem.ID?) -> Void
+    var hasOCRText: Bool = false
+    var onCopyOCRText: ((ClipboardItem.ID?) -> Void)? = nil
+    var onRetryOCR: ((ClipboardItem.ID?) -> Void)? = nil
+
+    private var isPDFFileItem: Bool {
+        item.filePreviewReferences.contains { reference in
+            !reference.isDirectory
+                && URL(fileURLWithPath: reference.path).pathExtension.caseInsensitiveCompare("pdf") == .orderedSame
+        }
+    }
 
     var body: some View {
         switch item.type {
@@ -59,6 +69,18 @@ struct HistoryTypeSpecificContextMenu: View {
                 onRevealImageInFinder(item.id)
             }
 
+            if hasOCRText, let onCopyOCRText {
+                Button(L("复制识别文字")) {
+                    onCopyOCRText(item.id)
+                }
+            }
+
+            if let onRetryOCR {
+                Button(L("重新识别")) {
+                    onRetryOCR(item.id)
+                }
+            }
+
             Divider()
         case .file:
             Button(L("打开文件")) {
@@ -75,6 +97,20 @@ struct HistoryTypeSpecificContextMenu: View {
 
             Button(L("在 Finder 中显示")) {
                 onRevealFilesInFinder(item.id)
+            }
+
+            if isPDFFileItem {
+                if hasOCRText, let onCopyOCRText {
+                    Button(L("复制识别文字")) {
+                        onCopyOCRText(item.id)
+                    }
+                }
+
+                if let onRetryOCR {
+                    Button(L("重新识别")) {
+                        onRetryOCR(item.id)
+                    }
+                }
             }
 
             Divider()

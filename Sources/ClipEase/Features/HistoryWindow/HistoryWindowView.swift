@@ -42,8 +42,9 @@ struct HistoryWindowView: View {
     @State private var isCommandKeyPressed = false
     @State var isSearchFocused = false
     @State var isSearchTextComposing = false
-    @State private var isSearchTextDrivenUpdate = false
-    @State private var didResetSearchViewportForCurrentPresentation = false
+    @State private var lastResetSearchSignature: String?
+    @State private var wasSearchActiveForScrollScope = false
+    @State private var selectionBeforeSearch: HistoryPreviewItem.ID?
     @State var appliedSearchQuery = ""
     @State var searchFocusRequestID = 0
     @State var pendingComposedSearchInputEvent: HistoryKeyboardPendingTextInputEvent?
@@ -682,8 +683,12 @@ struct HistoryWindowView: View {
         .onChange(of: inputState.isWindowVisible) { isVisible in
             assetPreheater.setEnabled(isVisible)
             if isVisible {
-                viewportState.didRestoreRememberedViewport = false
-                restoreRememberedViewportIfNeeded()
+                if focusState.pendingLatestFocusItemID == nil,
+                   store.latestItemFocusRequest == nil,
+                   !isSearchActive {
+                    viewportState.didRestoreRememberedViewport = false
+                    restoreRememberedViewportIfNeeded()
+                }
                 rebuildPreviewItemsIfNeededForVisibleWindow()
                 warmPreviewItemsForPreloadedHiddenWindowIfNeeded()
                 schedulePreheatVisibleAssets()
@@ -720,11 +725,16 @@ struct HistoryWindowView: View {
             rememberSelectedGroup()
             scheduleSearchUpdate(immediate: true)
         }
-        .onChange(of: searchUIState.text) { _ in
+        .onChange(of: searchUIState.text) { newText in
             if searchUIState.selectedTokenKind != nil {
                 searchUIState.selectedTokenKind = nil
             }
-            scheduleSearchUpdate(debounceNanoseconds: isSearchTextComposing ? 300_000_000 : 180_000_000)
+            if newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !searchUIState.criteria.hasActiveFilters {
+                scheduleSearchUpdate(immediate: true)
+            } else {
+                syncScrollScopeForSearchState(isSearchActive: true)
+                scheduleSearchUpdate(debounceNanoseconds: isSearchTextComposing ? 300_000_000 : 180_000_000)
+            }
         }
         .onChange(of: isSearchTextComposing) { isComposing in
             if !isComposing {
@@ -735,6 +745,9 @@ struct HistoryWindowView: View {
             if !searchTokens.contains(where: { $0.kind == searchUIState.selectedTokenKind }) {
                 searchUIState.selectedTokenKind = nil
             }
+            if isSearchActive {
+                syncScrollScopeForSearchState(isSearchActive: true)
+            }
             scheduleSearchUpdate(immediate: true)
         }
         .onChange(of: groupUIState.selectedGroup) { _ in
@@ -742,7 +755,9 @@ struct HistoryWindowView: View {
             let didChangeGroup = observedGroupSelection.map { $0 != selectedGroup } ?? false
             observedGroupSelection = selectedGroup
             rememberSelectedGroup()
-            HistoryScrollCoordinator.shared.setScope(selectedGroup.storageValue)
+            if !isSearchActive {
+                HistoryScrollCoordinator.shared.setScope(selectedGroup.storageValue)
+            }
             if suppressNextGroupNavigationReset {
                 suppressNextGroupNavigationReset = false
             } else if didChangeGroup {
@@ -1449,6 +1464,8 @@ struct HistoryWindowView: View {
 
     @ViewBuilder
     private func typeSpecificContextMenu(for item: HistoryPreviewItem) -> some View {
+        let hasOCRText = displayedSourceItem(with: item.id)
+            .map { !$0.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
         HistoryTypeSpecificContextMenu(
             item: item,
             onOpenLink: openLink,
@@ -1463,7 +1480,10 @@ struct HistoryWindowView: View {
             onOpenFile: openFile,
             onCopyFile: copyFile,
             onCopyFilePaths: copyFilePaths,
-            onRevealFilesInFinder: revealFilesInFinder
+            onRevealFilesInFinder: revealFilesInFinder,
+            hasOCRText: hasOCRText,
+            onCopyOCRText: copyOCRText,
+            onRetryOCR: retryOCR
         )
     }
 
@@ -2898,7 +2918,7 @@ struct HistoryWindowView: View {
     }
 
     private func clearSearchText() {
-        let fallbackID = selectedItemID
+        let fallbackID = selectionBeforeSearch ?? selectedItemID
         let shouldFocusTextInput = searchUIState.clearText()
         isSearchFocused = shouldFocusTextInput
         inputState.setTextInputFocused(shouldFocusTextInput)
@@ -2907,7 +2927,7 @@ struct HistoryWindowView: View {
 
     func clearSearchTextAndFilters() {
         let startedAt = CFAbsoluteTimeGetCurrent()
-        let fallbackID = selectedItemID
+        let fallbackID = selectionBeforeSearch ?? selectedItemID
         let shouldFocusTextInput = searchUIState.clearTextAndFilters(trigger: "search.clearButton")
         isSearchFocused = shouldFocusTextInput
         inputState.setTextInputFocused(shouldFocusTextInput)
@@ -2975,7 +2995,7 @@ struct HistoryWindowView: View {
     }
 
     private func clearAndCloseSearch() {
-        let fallbackID = selectedItemID
+        let fallbackID = selectionBeforeSearch ?? selectedItemID
         searchUIState.clearAndClose()
         restoreSelectionAfterClearingSearch(preferredID: fallbackID)
         closeSearch()
@@ -3377,7 +3397,8 @@ struct HistoryWindowView: View {
 
                 scheduleSearchUpdate(sourceItems: previewItemsForSearch, immediate: true)
                 if focusState.pendingLatestFocusItemID == nil,
-                   currentLatestClipboardFocusGeneration == focusState.latestClipboardFocusGeneration {
+                   currentLatestClipboardFocusGeneration == focusState.latestClipboardFocusGeneration,
+                   store.latestItemFocusRequest == nil {
                     restoreSelectionAfterPreviewRebuild(
                         preferredID: currentSelectedID,
                         previewedID: currentPreviewedItemID,
@@ -3448,6 +3469,10 @@ struct HistoryWindowView: View {
             return
         }
 
+        if request.isSearchActive {
+            syncScrollScopeForSearchState(isSearchActive: true)
+        }
+
         let searchStore = store
         PerformanceDiagnosticsService.shared.record(
             "search.schedule",
@@ -3467,12 +3492,24 @@ struct HistoryWindowView: View {
             searchCoordinator.markUnfilteredApplied()
             appliedSearchQuery = request.searchText
             applyUnfilteredPreviewResult()
-            if HistoryOrdinarySelectionRestorePolicy.canRestore(
+            let signature = searchResetSignature(
+                searchText: request.searchText,
+                criteria: request.criteria,
+                selectedGroup: request.selectedGroup
+            )
+            let shouldForceSearchReset = request.isSearchActive && lastResetSearchSignature != signature
+            if shouldForceSearchReset || HistoryOrdinarySelectionRestorePolicy.canRestore(
                 hasPendingLatestFocus: focusState.pendingLatestFocusItemID != nil,
                 hasPendingDefaultFocus: focusState.pendingDefaultFocusOnShow,
                 hasPendingPastedFocus: focusState.pendingPastedItemFocusOnNextShow != nil
             ) {
-                applySearchSelectionAndViewport(isSearchActive: request.isSearchActive)
+                applySearchSelectionAndViewport(
+                    isSearchActive: request.isSearchActive,
+                    searchSignature: request.isSearchActive ? signature : nil
+                )
+            }
+            if !request.isSearchActive {
+                syncScrollScopeForSearchState(isSearchActive: false)
             }
             PerformanceDiagnosticsService.shared.record(
                 "search.applyResults",
@@ -3523,21 +3560,29 @@ struct HistoryWindowView: View {
                 let result = coordinatorResult.filterResult
                 let applyStartedAt = CFAbsoluteTimeGetCurrent()
                 var transaction = Transaction()
-                let isTextDriven = isSearchTextDrivenUpdate
                 let shouldAnimateResults = false
                 transaction.disablesAnimations = true
-                if isTextDriven {
-                    isSearchTextDrivenUpdate = false
-                }
+                let signature = searchResetSignature(
+                    searchText: request.searchText,
+                    criteria: request.criteria,
+                    selectedGroup: request.selectedGroup
+                )
                 withTransaction(transaction) {
                     appliedSearchQuery = request.searchText
                     applyFilteredPreviewResult(result)
-                    if HistoryOrdinarySelectionRestorePolicy.canRestore(
+                    let shouldForceSearchReset = request.isSearchActive && lastResetSearchSignature != signature
+                    if shouldForceSearchReset || HistoryOrdinarySelectionRestorePolicy.canRestore(
                         hasPendingLatestFocus: focusState.pendingLatestFocusItemID != nil,
                         hasPendingDefaultFocus: focusState.pendingDefaultFocusOnShow,
                         hasPendingPastedFocus: focusState.pendingPastedItemFocusOnNextShow != nil
                     ) {
-                        applySearchSelectionAndViewport(isSearchActive: request.isSearchActive)
+                        applySearchSelectionAndViewport(
+                            isSearchActive: request.isSearchActive,
+                            searchSignature: request.isSearchActive ? signature : nil
+                        )
+                    }
+                    if !request.isSearchActive {
+                        syncScrollScopeForSearchState(isSearchActive: false)
                     }
                 }
                 PerformanceDiagnosticsService.shared.record(
@@ -3623,23 +3668,103 @@ struct HistoryWindowView: View {
     }
 
     private func ensureSelectionInFilteredItems() {
-        applySearchSelectionAndViewport(isSearchActive: isSearchActive)
+        let signature = isSearchActive
+            ? searchResetSignature(
+                searchText: searchUIState.text,
+                criteria: searchUIState.criteria,
+                selectedGroup: groupUIState.selectedGroup
+            )
+            : nil
+        applySearchSelectionAndViewport(
+            isSearchActive: isSearchActive,
+            searchSignature: signature
+        )
     }
 
-    private func applySearchSelectionAndViewport(isSearchActive: Bool) {
+    private func searchResetSignature(
+        searchText: String,
+        criteria: HistorySearchCriteria,
+        selectedGroup: HistoryGroupSelection
+    ) -> String {
+        let normalizedText = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let types = criteria.types.map(\.rawValue).sorted().joined(separator: ",")
+        let apps = criteria.sourceAppNames.sorted().joined(separator: ",")
+        let dates = criteria.dateRanges.map(\.rawValue).sorted().joined(separator: ",")
+        let groups = criteria.groups.map { group -> String in
+            switch group {
+            case .pinned:
+                return "pinned"
+            case .group(let groupID):
+                return "group:\(groupID.uuidString)"
+            }
+        }.sorted().joined(separator: ",")
+        return "\(selectedGroup.storageValue)|\(normalizedText)|t:\(types)|a:\(apps)|d:\(dates)|g:\(groups)"
+    }
+
+    private func syncScrollScopeForSearchState(isSearchActive active: Bool, restoreOnExit: Bool = true) {
+        if active {
+            if !wasSearchActiveForScrollScope {
+                wasSearchActiveForScrollScope = true
+                selectionBeforeSearch = selectedItemID ?? rememberedSelectedItemUUID()
+                HistoryScrollCoordinator.shared.setScope(
+                    HistoryScrollCoordinator.searchScope,
+                    restoreOffset: false
+                )
+            }
+            return
+        }
+
+        guard wasSearchActiveForScrollScope else {
+            lastResetSearchSignature = nil
+            return
+        }
+        wasSearchActiveForScrollScope = false
+        lastResetSearchSignature = nil
+        let savedSelection = selectionBeforeSearch
+        selectionBeforeSearch = nil
+        let targetScope = groupUIState.selectedGroup.storageValue
+        let shouldRestore = restoreOnExit &&
+            focusState.pendingLatestFocusItemID == nil &&
+            store.latestItemFocusRequest == nil
+        HistoryScrollCoordinator.shared.setScope(targetScope, restoreOffset: shouldRestore)
+        if shouldRestore {
+            if let savedSelection, containsFilteredItem(savedSelection) {
+                selectedItemID = savedSelection
+            }
+            viewportState.didRestoreRememberedViewport = true
+        }
+    }
+
+    private func applySearchSelectionAndViewport(
+        isSearchActive: Bool,
+        searchSignature: String? = nil
+    ) {
+        let resultIDs = filteredItems.map(\.id)
         let nextSelectedID = HistorySearchResultSelectionPolicy.selectedID(
             currentSelectedID: selectedItemID,
-            resultIDs: filteredItems.map(\.id),
+            resultIDs: resultIDs,
             isSearchActive: isSearchActive
         )
         selectedItemID = nextSelectedID
 
-        if isSearchActive,
-           !didResetSearchViewportForCurrentPresentation {
-            didResetSearchViewportForCurrentPresentation = true
-            resetSearchResultsViewport()
-        } else if !isSearchActive {
-            didResetSearchViewportForCurrentPresentation = false
+        if isSearchActive {
+            if resultIDs.isEmpty {
+                lastResetSearchSignature = nil
+            } else if let searchSignature, lastResetSearchSignature != searchSignature {
+                lastResetSearchSignature = searchSignature
+                focusState.pendingDefaultFocusOnShow = false
+                focusState.pendingLatestFocusItemID = nil
+                focusState.pendingLatestFocusTimestamp = nil
+                focusState.pendingLatestFocusReason = nil
+                focusState.pendingLatestFocusLockID = nil
+                resetSearchResultsViewport()
+            } else if lastResetSearchSignature == nil {
+                lastResetSearchSignature = searchSignature
+                focusState.pendingDefaultFocusOnShow = false
+                resetSearchResultsViewport()
+            }
+        } else {
+            lastResetSearchSignature = nil
         }
 
         guard let nextSelectedID else {
@@ -3670,11 +3795,21 @@ struct HistoryWindowView: View {
             width: measuredVisibleRect?.width ?? viewportStore.visibleRect.width,
             height: measuredVisibleRect?.height ?? viewportStore.visibleRect.height
         )
-        if abs(HistoryScrollCoordinator.shared.currentOffset) > 0.5 {
-            HistoryScrollCoordinator.shared.scrollToOffset(0, animated: false)
-        }
+        HistoryScrollCoordinator.shared.cancelWheelAnimation()
+        HistoryScrollCoordinator.shared.queuePendingOffset(0)
+        HistoryScrollCoordinator.shared.snapOffsetIfBound(0)
+        let resetSignature = lastResetSearchSignature
         Task { @MainActor in
             await Task.yield()
+            guard isSearchActive,
+                  lastResetSearchSignature == resetSignature,
+                  focusState.pendingLatestFocusItemID == nil else {
+                if viewportStore.mode == .firstPage {
+                    viewportStore.mode = .automatic
+                }
+                return
+            }
+            HistoryScrollCoordinator.shared.snapOffsetIfBound(0)
             if viewportStore.mode == .firstPage {
                 viewportStore.mode = .automatic
             }
@@ -3898,37 +4033,46 @@ struct HistoryWindowView: View {
         let requiresScopeRefresh = plan.resetsScope && (
             groupUIState.selectedGroup != .all || searchUIState.isVisible || isSearchActive
         )
+        let usesStoreOrder = plan.resetsScope || plan.consumesLatestFocus
+        if plan.consumesLatestFocus, let selectedID = plan.selectedID {
+            focusState.latestClipboardFocusGeneration &+= 1
+            focusState.pendingLatestFocusItemID = selectedID
+            focusState.pendingLatestFocusTimestamp = store.item(with: selectedID)?.createdAt
+            focusState.pendingLatestFocusReason = plan.playsEntranceAnimation ? .inserted : nil
+            focusState.pendingLatestFocusLockID = selectedID
+            viewportState.shouldResetHorizontalOffsetForPendingItemScroll = plan.resetsScope
+        }
+        selectedItemID = plan.selectedID
         if plan.resetsScope {
             suppressNextGroupNavigationReset = groupUIState.selectedGroup != .all
-            resetFiltersForLatestItemFocus()
+            syncScrollScopeForSearchState(isSearchActive: false, restoreOnExit: false)
             HistoryScrollCoordinator.shared.setScope(
                 HistoryGroupSelection.all.storageValue,
                 restoreOffset: false
             )
+            resetFiltersForLatestItemFocus()
         }
-        selectedItemID = plan.selectedID
 
+        applyViewportIntent(plan.viewport, useStoreOrder: usesStoreOrder)
         if requiresScopeRefresh {
             Task { @MainActor in
                 await Task.yield()
                 guard selectedItemID == plan.selectedID else {
                     return
                 }
-                applyViewportIntent(plan.viewport)
+                applyViewportIntent(plan.viewport, useStoreOrder: usesStoreOrder)
             }
-        } else {
-            applyViewportIntent(plan.viewport)
         }
 
         finishApplyingPresentationPlan(plan)
     }
 
-    private func applyViewportIntent(_ viewport: HistoryViewportIntent) {
+    private func applyViewportIntent(_ viewport: HistoryViewportIntent, useStoreOrder: Bool = false) {
         switch viewport {
         case .first:
             if abs(HistoryScrollCoordinator.shared.currentOffset) > 0.5 {
-            HistoryScrollCoordinator.shared.scrollToOffset(0, animated: false)
-        }
+                HistoryScrollCoordinator.shared.scrollToOffset(0, animated: false)
+            }
         case .restore:
             HistoryScrollCoordinator.shared.restoreSavedOffset()
         case .item(let itemID, let animated):
@@ -3936,14 +4080,17 @@ struct HistoryWindowView: View {
                 scrollToItemWhenRendered(itemID, animated: true)
             } else if let offset = HistoryPresentationPlanner.leadingOffset(
                 for: itemID,
-                orderedIDs: filteredItems.map(\.id)
+                orderedIDs: useStoreOrder ? store.items.map(\.id) : filteredItems.map(\.id)
             ) {
                 viewportStore.resetForLatestFocus(
                     offsetX: offset,
                     width: viewportStore.visibleRect.width,
                     height: viewportStore.visibleRect.height
                 )
-                HistoryScrollCoordinator.shared.snapOffsetIfBound(offset)
+                HistoryScrollCoordinator.shared.snapOffsetIfBound(
+                    offset,
+                    forScope: useStoreOrder ? HistoryGroupSelection.all.storageValue : nil
+                )
             }
         }
     }
@@ -4015,7 +4162,8 @@ struct HistoryWindowView: View {
     }
 
     private func applyPendingDefaultFocusOnShowIfNeeded() {
-        guard focusState.pendingDefaultFocusOnShow,
+        guard !isSearchActive,
+              focusState.pendingDefaultFocusOnShow,
               focusState.pendingLatestFocusItemID == nil else {
             return
         }
@@ -4111,19 +4259,37 @@ struct HistoryWindowView: View {
 
         Task { @MainActor in
             await Task.yield()
-            guard viewportState.pendingItemScrollID == id,
-                  containsFilteredItem(id) else {
+            guard viewportState.pendingItemScrollID == id else {
                 return
             }
 
-            if let targetOffset = programmaticJumpTargetOffset(for: id) {
+            if containsFilteredItem(id) {
+                if let targetOffset = programmaticJumpTargetOffset(for: id) {
+                    viewportStore.resetForLatestFocus(
+                        offsetX: targetOffset,
+                        width: viewportStore.visibleRect.width,
+                        height: viewportStore.visibleRect.height
+                    )
+                }
+                viewportState.itemScrollRequestID = UUID()
+                return
+            }
+
+            if let fallbackOffset = HistoryPresentationPlanner.leadingOffset(
+                for: id,
+                orderedIDs: store.items.map(\.id)
+            ) {
                 viewportStore.resetForLatestFocus(
-                    offsetX: targetOffset,
+                    offsetX: fallbackOffset,
                     width: viewportStore.visibleRect.width,
                     height: viewportStore.visibleRect.height
                 )
+                HistoryScrollCoordinator.shared.snapOffsetIfBound(
+                    fallbackOffset,
+                    forScope: HistoryGroupSelection.all.storageValue
+                )
+                viewportState.itemScrollRequestID = UUID()
             }
-            viewportState.itemScrollRequestID = UUID()
         }
     }
 
@@ -4166,22 +4332,29 @@ struct HistoryWindowView: View {
     }
 
     private func resetFiltersForLatestItemFocus() {
+        var didChangeFilterState = false
         if groupUIState.selectedGroup != .all {
             groupUIState.selectedGroup = .all
             rememberSelectedGroup()
+            didChangeFilterState = true
         }
 
-        guard searchUIState.isVisible || isSearchActive else {
-            return
+        if searchUIState.isVisible || isSearchActive {
+            syncScrollScopeForSearchState(isSearchActive: false, restoreOnExit: false)
+            lastResetSearchSignature = nil
+            searchUIState.text = ""
+            searchUIState.criteria = HistorySearchCriteria()
+            searchUIState.selectedTokenKind = nil
+            searchUIState.isVisible = false
+            isSearchFocused = false
+            inputState.setSearchVisible(false)
+            inputState.setTextInputFocused(false)
+            didChangeFilterState = true
         }
 
-        searchUIState.text = ""
-        searchUIState.criteria = HistorySearchCriteria()
-        searchUIState.selectedTokenKind = nil
-        searchUIState.isVisible = false
-        isSearchFocused = false
-        inputState.setSearchVisible(false)
-        inputState.setTextInputFocused(false)
+        if didChangeFilterState {
+            scheduleSearchUpdate(immediate: true)
+        }
     }
 
     private func restoreSelectionAfterClearingSearch(preferredID: HistoryPreviewItem.ID?) {
@@ -4225,6 +4398,10 @@ struct HistoryWindowView: View {
     }
 
     private func restoreRememberedViewportIfNeeded() {
+        guard !isSearchActive,
+              store.latestItemFocusRequest == nil else {
+            return
+        }
         if let pendingPresentation = inputState.presentationRequest,
            lastAppliedPresentationRequestID != pendingPresentation.id {
             return
@@ -4692,6 +4869,7 @@ struct HistoryWindowView: View {
 @MainActor
 final class HistoryScrollCoordinator {
     static let shared = HistoryScrollCoordinator()
+    static let searchScope = "__search__"
     private static let savedOffsetsStorageKey = "history.savedScrollOffsetsByScope"
     var onOffsetChange: ((CGFloat) -> Void)?
     var onUserScroll: (() -> Void)?
@@ -4700,15 +4878,23 @@ final class HistoryScrollCoordinator {
     private var boundsObserver: ClipViewBoundsObserver?
     private var isProgrammaticScroll = false
     private var animatedScrollGeneration: UInt64 = 0
+    private var activeAnimatedPendingOffset: CGFloat?
     private var lastOffsetNotificationTime: CFTimeInterval = 0
     private var pendingOffsetNotificationTask: Task<Void, Never>?
     private var needsRestoreOnNextBinding = false
     private var pendingOffsetForNextBinding: CGFloat?
+    private var pendingOffsetPreservesUntilWide = false
+    private var pendingOffsetWaitInitialWidth: CGFloat?
     private var coalescedScrollRequest: ScrollRequest?
     private var coalescedScrollTask: Task<Void, Never>?
     private var currentScope = "all"
+    private var transientSearchOffset: CGFloat = 0
     private var savedOffsetsByScope: [String: CGFloat] = [:]
     private var persistOffsetsTask: Task<Void, Never>?
+
+    func cancelWheelAnimation() {
+        (scrollView as? HistoryCardRailScrollView)?.cancelWheelAnimation()
+    }
 
     func update(scrollView: NSScrollView) {
         if self.scrollView === scrollView {
@@ -4723,16 +4909,36 @@ final class HistoryScrollCoordinator {
     }
 
     func setScope(_ scope: String, restoreOffset: Bool = true) {
-        if let scrollView, currentScope != scope {
+        if let scrollView, currentScope != scope, currentScope != Self.searchScope {
             saveOffset(scrollView.contentView.bounds.minX)
         }
+        let wasSearchScope = currentScope == Self.searchScope
         currentScope = scope
+        if scope == Self.searchScope {
+            transientSearchOffset = 0
+            return
+        }
+        if wasSearchScope {
+            transientSearchOffset = 0
+        }
+        if wasSearchScope && restoreOffset {
+            // 退出搜索恢复原分组位置前，丢弃搜索期残留的 pendingOffset（如 offset=0），避免短路 restoreSavedOffset。
+            pendingOffsetForNextBinding = nil
+            pendingOffsetPreservesUntilWide = false
+            pendingOffsetWaitInitialWidth = nil
+            activeAnimatedPendingOffset = nil
+        }
         if restoreOffset {
             restoreSavedOffset()
         }
     }
 
     func restoreSavedOffset() {
+        guard currentScope != Self.searchScope else {
+            needsRestoreOnNextBinding = false
+            return
+        }
+
         guard pendingOffsetForNextBinding == nil else {
             needsRestoreOnNextBinding = false
             return
@@ -4764,6 +4970,12 @@ final class HistoryScrollCoordinator {
 
     func saveOffset(_ offsetX: CGFloat) {
         let savedOffset = max(0, offsetX)
+        if currentScope == Self.searchScope {
+            transientSearchOffset = savedOffset
+            scheduleOffsetChangeNotification(savedOffset)
+            return
+        }
+
         let previousOffset = savedOffsetsByScope[currentScope]
         guard previousOffset == nil || abs((previousOffset ?? 0) - savedOffset) > 0.5 else {
             return
@@ -4831,25 +5043,33 @@ final class HistoryScrollCoordinator {
     }
 
     func captureCurrentOffset() {
-        guard let scrollView else {
-            return
+        if let scrollView, currentScope != Self.searchScope {
+            saveOffset(scrollView.contentView.bounds.minX)
         }
-
-        saveOffset(scrollView.contentView.bounds.minX)
         persistOffsetsTask?.cancel()
         UserDefaults.standard.set(savedOffsetsStorageValue(), forKey: Self.savedOffsetsStorageKey)
     }
 
     func discardSavedOffset(for scope: String) {
-        savedOffsetsByScope[scope] = 0
+        if scope == Self.searchScope {
+            transientSearchOffset = 0
+        } else {
+            savedOffsetsByScope[scope] = 0
+        }
         if currentScope == scope {
             pendingOffsetForNextBinding = nil
+            pendingOffsetPreservesUntilWide = false
+            pendingOffsetWaitInitialWidth = nil
+            activeAnimatedPendingOffset = nil
             needsRestoreOnNextBinding = false
         }
     }
 
-    func queuePendingOffset(_ offsetX: CGFloat) {
+    func queuePendingOffset(_ offsetX: CGFloat, waitingBeyondWidth initialWidth: CGFloat? = nil) {
         pendingOffsetForNextBinding = max(0, offsetX)
+        pendingOffsetPreservesUntilWide = true
+        pendingOffsetWaitInitialWidth = initialWidth
+        activeAnimatedPendingOffset = nil
         needsRestoreOnNextBinding = false
     }
 
@@ -4858,8 +5078,14 @@ final class HistoryScrollCoordinator {
         coalescedScrollTask?.cancel()
         coalescedScrollRequest = nil
         animatedScrollGeneration &+= 1
+        isProgrammaticScroll = false
+        if let activeAnimatedPendingOffset, pendingOffsetForNextBinding == activeAnimatedPendingOffset {
+            pendingOffsetForNextBinding = nil
+        }
+        activeAnimatedPendingOffset = nil
+        cancelWheelAnimation()
         if let targetScope, currentScope != targetScope {
-            if let scrollView {
+            if let scrollView, currentScope != Self.searchScope {
                 saveOffset(scrollView.contentView.bounds.minX)
             }
             currentScope = targetScope
@@ -4869,13 +5095,23 @@ final class HistoryScrollCoordinator {
             return
         }
 
-        pendingOffsetForNextBinding = nil
-        needsRestoreOnNextBinding = false
         let clipView = scrollView.contentView
-        let documentWidth = scrollView.documentView?.bounds.width ?? 0
+        var documentWidth = scrollView.documentView?.bounds.width ?? 0
         if documentWidth <= 0.5 {
             forceLayout()
+            documentWidth = scrollView.documentView?.bounds.width ?? 0
         }
+        let maxX = max(documentWidth - clipView.bounds.width, 0)
+        if clampedTarget > maxX + 0.5 {
+            // 宽度不足（快照尚未含新卡或窄分组宽度尚未展开）：保留目标 offset，记录当前宽度避免永久挂起。
+            queuePendingOffset(clampedTarget, waitingBeyondWidth: documentWidth)
+            return
+        }
+
+        pendingOffsetForNextBinding = nil
+        pendingOffsetPreservesUntilWide = false
+        pendingOffsetWaitInitialWidth = nil
+        needsRestoreOnNextBinding = false
         scrollToClampedOffset(
             clampedTarget,
             in: scrollView,
@@ -4889,7 +5125,10 @@ final class HistoryScrollCoordinator {
     }
 
     var currentOffset: CGFloat {
-        scrollView?.contentView.bounds.minX ?? savedOffsetsByScope[currentScope] ?? 0
+        if let scrollView {
+            return scrollView.contentView.bounds.minX
+        }
+        return currentScope == Self.searchScope ? transientSearchOffset : (savedOffsetsByScope[currentScope] ?? 0)
     }
 
     var visibleDocumentRect: CGRect? {
@@ -4905,6 +5144,12 @@ final class HistoryScrollCoordinator {
     }
 
     func detachScrollView() {
+        animatedScrollGeneration &+= 1
+        isProgrammaticScroll = false
+        if let activeAnimatedPendingOffset, pendingOffsetForNextBinding == activeAnimatedPendingOffset {
+            pendingOffsetForNextBinding = nil
+        }
+        activeAnimatedPendingOffset = nil
         scrollView = nil
         observedClipView = nil
         boundsObserver = nil
@@ -4948,9 +5193,9 @@ final class HistoryScrollCoordinator {
     }
 
     private func performScrollToOffset(_ offsetX: CGFloat, animated: Bool, suppressUserOffsetSave: Bool = false) {
+        cancelWheelAnimation()
         guard let scrollView else {
-            pendingOffsetForNextBinding = offsetX
-            needsRestoreOnNextBinding = false
+            queuePendingOffset(offsetX)
             if !suppressUserOffsetSave {
                 saveOffset(offsetX)
             }
@@ -4960,7 +5205,12 @@ final class HistoryScrollCoordinator {
         if (scrollView.documentView?.bounds.width ?? 0) <= 0.5 {
             forceLayout()
         }
+        if let activeAnimatedPendingOffset, pendingOffsetForNextBinding == activeAnimatedPendingOffset {
+            pendingOffsetForNextBinding = nil
+        }
+        activeAnimatedPendingOffset = nil
         pendingOffsetForNextBinding = nil
+        pendingOffsetPreservesUntilWide = false
         needsRestoreOnNextBinding = false
         let clipView = scrollView.contentView
         scrollToClampedOffset(
@@ -4986,6 +5236,7 @@ final class HistoryScrollCoordinator {
             return
         }
 
+        cancelWheelAnimation()
         let clipView = scrollView.contentView
         scrollToClampedOffset(clipView.bounds.minX + deltaX, in: scrollView, clipView: clipView, animated: animated)
     }
@@ -5003,43 +5254,74 @@ final class HistoryScrollCoordinator {
         let nextX = min(max(offsetX, 0), maxX)
 
         guard abs(nextX - clipView.bounds.minX) > 0.5 else {
-            saveOffset(preserveSavedOffset ?? nextX)
+            animatedScrollGeneration &+= 1
+            isProgrammaticScroll = false
+            if let activeAnimatedPendingOffset, pendingOffsetForNextBinding == activeAnimatedPendingOffset {
+                pendingOffsetForNextBinding = nil
+            }
+            activeAnimatedPendingOffset = nil
+            cancelWheelAnimation()
+            if !suppressUserOffsetSave {
+                saveOffset(preserveSavedOffset ?? nextX)
+            }
             return
         }
 
+        cancelWheelAnimation()
         if animated {
             animatedScrollGeneration &+= 1
             let generation = animatedScrollGeneration
             if abs(nextX - clipView.bounds.minX) <= HistoryWindowPanelMetrics.itemStride * 3 {
                 onOffsetChange?(nextX)
             }
+            if let activeAnimatedPendingOffset, pendingOffsetForNextBinding == activeAnimatedPendingOffset {
+                pendingOffsetForNextBinding = nil
+            }
+            let ownsPendingOffset = suppressUserOffsetSave
+            activeAnimatedPendingOffset = ownsPendingOffset ? nextX : nil
+            self.isProgrammaticScroll = true
+            if ownsPendingOffset {
+                self.pendingOffsetForNextBinding = nextX
+                self.pendingOffsetPreservesUntilWide = false
+            }
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.26
                 context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
-                self.isProgrammaticScroll = true
-                if suppressUserOffsetSave {
-                    self.pendingOffsetForNextBinding = nextX
-                }
                 clipView.animator().setBoundsOrigin(NSPoint(x: nextX, y: clipView.bounds.minY))
-            } completionHandler: {
+            } completionHandler: { [weak self, weak scrollView, weak clipView] in
                 MainActor.assumeIsolated {
-                    guard self.animatedScrollGeneration == generation else {
+                    guard let self,
+                          self.animatedScrollGeneration == generation else {
                         return
                     }
-                    scrollView.reflectScrolledClipView(clipView)
-                    self.saveOffset(preserveSavedOffset ?? nextX)
-                    if suppressUserOffsetSave {
+                    if let scrollView, let clipView {
+                        scrollView.reflectScrolledClipView(clipView)
+                    }
+                    if !suppressUserOffsetSave {
+                        self.saveOffset(preserveSavedOffset ?? nextX)
+                    }
+                    if ownsPendingOffset, self.pendingOffsetForNextBinding == nextX {
                         self.pendingOffsetForNextBinding = nil
+                    }
+                    if ownsPendingOffset, self.activeAnimatedPendingOffset == nextX {
+                        self.activeAnimatedPendingOffset = nil
                     }
                     self.isProgrammaticScroll = false
                 }
             }
         } else {
+            animatedScrollGeneration &+= 1
+            if let activeAnimatedPendingOffset, pendingOffsetForNextBinding == activeAnimatedPendingOffset {
+                pendingOffsetForNextBinding = nil
+            }
+            activeAnimatedPendingOffset = nil
             isProgrammaticScroll = true
+            defer { isProgrammaticScroll = false }
             clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.minY))
             scrollView.reflectScrolledClipView(clipView)
-            saveOffset(preserveSavedOffset ?? nextX)
-            isProgrammaticScroll = false
+            if !suppressUserOffsetSave {
+                saveOffset(preserveSavedOffset ?? nextX)
+            }
         }
     }
 
@@ -5051,8 +5333,23 @@ final class HistoryScrollCoordinator {
         }
 
         if let pendingOffsetForNextBinding {
+            let documentWidth = documentView.bounds.width
+            let maxX = max(documentWidth - scrollView.contentView.bounds.width, 0)
+            let target = max(0, pendingOffsetForNextBinding)
+            if pendingOffsetPreservesUntilWide, target > maxX + 0.5 {
+                if let waitWidth = pendingOffsetWaitInitialWidth,
+                   documentWidth <= waitWidth + 0.5 {
+                    return
+                }
+                if pendingOffsetWaitInitialWidth == nil {
+                    return
+                }
+            }
             self.pendingOffsetForNextBinding = nil
-            performScrollToOffset(pendingOffsetForNextBinding, animated: false)
+            self.pendingOffsetPreservesUntilWide = false
+            self.pendingOffsetWaitInitialWidth = nil
+            self.activeAnimatedPendingOffset = nil
+            performScrollToOffset(target, animated: false)
             return
         }
 
@@ -5094,6 +5391,9 @@ final class HistoryScrollCoordinator {
             return
         }
 
+        pendingOffsetForNextBinding = nil
+        pendingOffsetPreservesUntilWide = false
+        pendingOffsetWaitInitialWidth = nil
         onUserScroll?()
         saveOffset(offsetX)
     }

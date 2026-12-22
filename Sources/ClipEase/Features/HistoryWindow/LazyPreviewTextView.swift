@@ -205,7 +205,6 @@ struct LazyPreviewTextView: NSViewRepresentable {
             let waitBetweenChunks = self.waitBetweenChunks
 
             appendTask = Task { @MainActor [weak textView] in
-                var renderedText = ""
                 var start = text.startIndex
 
                 while start < text.endIndex {
@@ -218,11 +217,7 @@ struct LazyPreviewTextView: NSViewRepresentable {
                         offsetBy: chunkSize,
                         limitedBy: text.endIndex
                     ) ?? text.endIndex
-                    guard Self.append(
-                        text[start..<end],
-                        to: &renderedText,
-                        in: textView
-                    ) else {
+                    guard Self.append(text[start..<end], in: textView) else {
                         return
                     }
 
@@ -249,14 +244,22 @@ struct LazyPreviewTextView: NSViewRepresentable {
 
         private static func append(
             _ chunk: Substring,
-            to renderedText: inout String,
             in textView: NSTextView?
         ) -> Bool {
-            guard let textView else {
+            guard let textView,
+                  let textStorage = textView.textStorage else {
                 return false
             }
-            renderedText.append(contentsOf: chunk)
-            textView.string = renderedText
+            var attributes: [NSAttributedString.Key: Any] = [:]
+            if let font = textView.font {
+                attributes[.font] = font
+            }
+            if let textColor = textView.textColor {
+                attributes[.foregroundColor] = textColor
+            }
+            textStorage.beginEditing()
+            textStorage.append(NSAttributedString(string: String(chunk), attributes: attributes))
+            textStorage.endEditing()
             return true
         }
 

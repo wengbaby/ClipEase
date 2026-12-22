@@ -191,6 +191,143 @@ import Testing
 }
 
 @MainActor
+@Test func collectionRailKeepsPendingOffsetAcrossNarrowSnapshotAndLandsAfterExpansion() throws {
+    let coordinator = HistoryScrollCoordinator.shared
+    let testScope = "test.collectionRail.narrowExpand.\(UUID().uuidString)"
+    let savedJSON = try #require(
+        String(data: JSONEncoder().encode([testScope: 200.0]), encoding: .utf8)
+    )
+    defer {
+        coordinator.discardSavedOffset(for: testScope)
+        coordinator.detachScrollView()
+        coordinator.setScope("all", restoreOffset: false)
+    }
+
+    coordinator.detachScrollView()
+    coordinator.loadSavedOffsets(from: savedJSON)
+    coordinator.setScope(testScope, restoreOffset: false)
+
+    let window = makeHostedTestWindow(width: 1000, height: HistoryCardRailLayout.expectedRailHeight)
+    let controller = HistoryCardCollectionViewController()
+    let interactionStore = HistoryCardInteractionStore()
+    let callbacks = HistoryCardRailCallbacks()
+
+    window.contentViewController = controller
+    controller.view.frame = NSRect(x: 0, y: 0, width: 1000, height: HistoryCardRailLayout.expectedRailHeight)
+
+    // 先绑定仅 3 张卡片的窄快照（maxX == 0）
+    let narrowItems = makeTestPreviewItems(count: 3)
+    controller.apply(
+        input: makeSnapshotInput(items: narrowItems),
+        callbacks: callbacks,
+        interactionStore: interactionStore
+    )
+    window.layoutIfNeeded()
+    controller.collectionView.layoutSubtreeIfNeeded()
+
+    // 窄宽度下 snap 到 1080：必须保留 pendingOffset 且不以截断值覆写旧保存值
+    coordinator.snapOffsetIfBound(1080, forScope: testScope)
+    #expect(coordinator.hasPendingExplicitOffset)
+    let savedBeforeExpand = try decodedOffsets(from: coordinator.savedOffsetsStorageValue())
+    #expect(savedBeforeExpand[testScope] == 200.0)
+
+    // 更新为 50 张卡片并布局后，应自动落到 1080 并清空 pendingOffset
+    let wideItems = makeTestPreviewItems(count: 50)
+    controller.apply(
+        input: makeSnapshotInput(items: wideItems),
+        callbacks: callbacks,
+        interactionStore: interactionStore
+    )
+    window.layoutIfNeeded()
+    controller.collectionView.layoutSubtreeIfNeeded()
+
+    #expect(!coordinator.hasPendingExplicitOffset)
+    #expect(abs(controller.scrollView.contentView.bounds.minX - 1080) < 1.0)
+}
+
+@MainActor
+@Test func collectionRailCancelWheelAnimationResetsPendingTarget() throws {
+    let coordinator = HistoryScrollCoordinator.shared
+    let testScope = "test.collectionRail.cancelWheel.\(UUID().uuidString)"
+    defer {
+        coordinator.discardSavedOffset(for: testScope)
+        coordinator.detachScrollView()
+        coordinator.setScope("all", restoreOffset: false)
+    }
+
+    let scrollView = HistoryCardRailScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 292))
+    let documentView = NSView(frame: NSRect(x: 0, y: 0, width: 3000, height: 292))
+    scrollView.documentView = documentView
+    coordinator.setScope(testScope, restoreOffset: false)
+    coordinator.update(scrollView: scrollView)
+
+    let cgEvent = try #require(
+        CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .line,
+            wheelCount: 1,
+            wheel1: -3,
+            wheel2: 0,
+            wheel3: 0
+        )
+    )
+    let nsEvent = try #require(NSEvent(cgEvent: cgEvent))
+    scrollView.scrollWheel(with: nsEvent)
+    #expect(scrollView.pendingWheelTargetX != nil)
+
+    coordinator.cancelWheelAnimation()
+    #expect(scrollView.pendingWheelTargetX == nil)
+}
+
+@MainActor
+@Test func scrollCoordinatorSearchScopeIsolatesSavedOffsetsAndRestoresOriginalScope() throws {
+    let coordinator = HistoryScrollCoordinator.shared
+    let testScope = "test.collectionRail.searchScope.\(UUID().uuidString)"
+    defer {
+        coordinator.discardSavedOffset(for: testScope)
+        coordinator.detachScrollView()
+        coordinator.setScope("all", restoreOffset: false)
+    }
+
+    let window = makeHostedTestWindow(width: 1000, height: HistoryCardRailLayout.expectedRailHeight)
+    let controller = HistoryCardCollectionViewController()
+    let interactionStore = HistoryCardInteractionStore()
+    window.contentViewController = controller
+    controller.view.frame = NSRect(x: 0, y: 0, width: 1000, height: HistoryCardRailLayout.expectedRailHeight)
+
+    controller.apply(
+        input: makeSnapshotInput(items: makeTestPreviewItems(count: 50)),
+        callbacks: HistoryCardRailCallbacks(),
+        interactionStore: interactionStore
+    )
+    window.layoutIfNeeded()
+    controller.collectionView.layoutSubtreeIfNeeded()
+
+    coordinator.setScope(testScope, restoreOffset: false)
+    coordinator.snapOffsetIfBound(810, forScope: testScope)
+    #expect(abs(controller.scrollView.contentView.bounds.minX - 810) < 1.0)
+
+    // 进入搜索隔离 scope 并模拟滚动，绝不污染原 scope 或写入 "__search__"
+    coordinator.setScope(HistoryScrollCoordinator.searchScope, restoreOffset: false)
+    coordinator.snapOffsetIfBound(1350)
+    coordinator.saveOffset(1350)
+    coordinator.captureCurrentOffset()
+
+    let savedDuringSearch = try decodedOffsets(from: coordinator.savedOffsetsStorageValue())
+    #expect(savedDuringSearch[HistoryScrollCoordinator.searchScope] == nil)
+    #expect(abs((savedDuringSearch[testScope] ?? 0) - 810) < 1.0)
+
+    // 退出搜索后自动恢复搜索前原位置 810
+    coordinator.setScope(testScope, restoreOffset: true)
+    #expect(abs(controller.scrollView.contentView.bounds.minX - 810) < 1.0)
+}
+
+private func decodedOffsets(from storageValue: String) throws -> [String: Double] {
+    let data = try #require(storageValue.data(using: .utf8))
+    return try JSONDecoder().decode([String: Double].self, from: data)
+}
+
+@MainActor
 private func makeHostedTestWindow(width: CGFloat, height: CGFloat) -> NSWindow {
     NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: width, height: height),

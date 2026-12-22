@@ -42,7 +42,7 @@ import Testing
 @Test func githubReleaseUpdateCheckerFallsBackToLatestPageWhenAPIIsRateLimited() async throws {
     let apiURL = URL(string: "https://api.example.test/repos/wengbaby/ClipEase/releases/latest")!
     let latestPageURL = URL(string: "https://github.example.test/wengbaby/ClipEase/releases/latest")!
-    let latestTagURL = URL(string: "https://github.example.test/wengbaby/ClipEase/releases/tag/v2.3.160-260708.0012")!
+    let latestTagURL = URL(string: "https://github.com/wengbaby/ClipEase/releases/tag/v2.3.160-260708.0012")!
     let session = URLSession.updateCheckerMockSession(
         responses: [
             apiURL: .init(statusCode: 403, data: Data(#"{"message":"API rate limit exceeded"}"#.utf8)),
@@ -65,6 +65,67 @@ import Testing
     #expect(info.version == "2.3.160")
     #expect(info.releaseURL == latestTagURL)
     #expect(info.downloadURL == nil)
+}
+
+@Test func githubReleaseUpdateCheckerRejectsDisallowedUpdateURLs() throws {
+    #expect(GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://github.com/wengbaby/ClipEase/releases/tag/v2.5.0")!))
+    #expect(GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://objects.githubusercontent.com/assets/ClipEase.dmg")!))
+    #expect(GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://release-assets.githubusercontent.com/github-production-release-asset/1")!))
+    #expect(GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://sub.github.com/path")!))
+
+    #expect(!GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "http://github.com/wengbaby/ClipEase/releases/tag/v2.5.0")!))
+    #expect(!GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://evil-github.com/wengbaby/ClipEase/releases/tag/v2.5.0")!))
+    #expect(!GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://github.com.evil.test/wengbaby/ClipEase/releases/tag/v2.5.0")!))
+    #expect(!GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://attacker.example/ClipEase.dmg")!))
+
+    let maliciousReleaseJSON = """
+    {
+      "tag_name": "v9.9.9",
+      "name": "ClipEase 9.9.9",
+      "html_url": "https://evil.example/releases/v9.9.9",
+      "published_at": "2026-06-23T13:00:00Z",
+      "assets": []
+    }
+    """
+    let maliciousRelease = try JSONDecoder.releaseFixtureDecoder.decode(
+        GitHubRelease.self,
+        from: Data(maliciousReleaseJSON.utf8)
+    )
+    #expect(throws: AppUpdateCheckError.invalidResponse) {
+        try GitHubReleaseUpdateChecker.result(from: maliciousRelease, currentVersion: "2.5.0")
+    }
+
+    let maliciousAssetJSON = """
+    {
+      "tag_name": "v9.9.9",
+      "name": "ClipEase 9.9.9",
+      "html_url": "https://github.com/wengbaby/ClipEase/releases/tag/v9.9.9",
+      "published_at": "2026-06-23T13:00:00Z",
+      "assets": [
+        {
+          "name": "ClipEase-9.9.9.dmg",
+          "browser_download_url": "https://evil.example/ClipEase-9.9.9.dmg"
+        }
+      ]
+    }
+    """
+    let maliciousAssetRelease = try JSONDecoder.releaseFixtureDecoder.decode(
+        GitHubRelease.self,
+        from: Data(maliciousAssetJSON.utf8)
+    )
+    let result = try GitHubReleaseUpdateChecker.result(from: maliciousAssetRelease, currentVersion: "2.5.0")
+    guard case .updateAvailable(let info) = result else {
+        Issue.record("Expected updateAvailable")
+        return
+    }
+    #expect(info.downloadURL == nil)
+
+    #expect(throws: AppUpdateCheckError.invalidResponse) {
+        try GitHubReleaseUpdateChecker.result(
+            fromLatestReleasePageURL: URL(string: "http://github.com/wengbaby/ClipEase/releases/tag/v9.9.9")!,
+            currentVersion: "2.5.0"
+        )
+    }
 }
 
 private func releaseFixture(

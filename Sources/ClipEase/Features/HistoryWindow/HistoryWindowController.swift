@@ -50,7 +50,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
     private let panelHeight: CGFloat = HistoryWindowPanelMetrics.height
     private let panelAnimationDistance: CGFloat = HistoryWindowPanelMetrics.animationDistance
     private let panelAnimationDuration: TimeInterval = 0.22
-    private var accessibilityDisplayOptionsObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var accessibilityDisplayOptionsObserver: NSObjectProtocol?
     private let store: ClipboardHistoryStore
     private let pasteExecutor: PasteExecutor
     private let accessibilityPermissionState: AccessibilityPermissionState
@@ -63,6 +63,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
     private let keyboardRouter = HistoryKeyboardActionRouter()
     private let keyboardEventTap: HistoryKeyboardEventTap
     private let eventMonitorBackend: any HistoryWindowEventMonitorBackend
+    private let usesSystemEventMonitorBackend: Bool
     private let panelFactory: (() -> HistoryPanel)?
     private let openAnimationCompletionDriver: (any HistoryWindowOpenAnimationCompletionDriver)?
     private let setOCRInteractiveThrottleActive: (Bool) -> Void
@@ -70,8 +71,8 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
     private var appearanceObservation: AnyCancellable?
     private var panel: HistoryPanel?
     private var hostingView: HistoryWindowHostingView<HistoryWindowView>?
-    private var outsideClickMonitor: Any?
-    private var localOutsideClickMonitor: Any?
+    nonisolated(unsafe) private var outsideClickMonitor: Any?
+    nonisolated(unsafe) private var localOutsideClickMonitor: Any?
     private var isClosing = false
     private weak var previousFrontmostApplication: NSRunningApplication?
     private var lastKnownPanelFrame: NSRect?
@@ -113,6 +114,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         } else {
             self.keyboardEventTap = HistoryKeyboardEventTap(inputState: resolvedInputState)
         }
+        self.usesSystemEventMonitorBackend = eventMonitorBackend == nil
         self.eventMonitorBackend = eventMonitorBackend ?? SystemHistoryWindowEventMonitorBackend.shared
         self.panelFactory = panelFactory
         self.openAnimationCompletionDriver = openAnimationCompletionDriver
@@ -125,6 +127,20 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         appearanceObservation = appearanceSettings.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async {
                 self?.applyAppearancePreference()
+            }
+        }
+    }
+
+    deinit {
+        if let accessibilityDisplayOptionsObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityDisplayOptionsObserver)
+        }
+        if usesSystemEventMonitorBackend {
+            if let outsideClickMonitor {
+                NSEvent.removeMonitor(outsideClickMonitor)
+            }
+            if let localOutsideClickMonitor {
+                NSEvent.removeMonitor(localOutsideClickMonitor)
             }
         }
     }
@@ -249,8 +265,8 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         appMenuController.setStatusToastAnchorWindow(panel)
         let wasVisible = panel.isVisible
         let shouldAnimate = !wasVisible
-        let hasPendingFocus = store.latestItemFocusRequest != nil
-        let latestFocusRequest = store.consumeLatestItemFocusRequest()
+        let latestFocusRequest = store.latestItemFocusRequest
+        let hasPendingFocus = latestFocusRequest != nil
         let hasPresentationPlan = latestFocusRequest != nil
         if let latestFocusRequest {
             let presentationPlan = HistoryPresentationPlanner.show(
@@ -270,6 +286,9 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
                 )
             }
             inputState.requestPresentation(presentationPlan)
+            if store.latestItemFocusRequest?.id == latestFocusRequest.id {
+                _ = store.consumeLatestItemFocusRequest()
+            }
         }
         let hadPendingExplicitOffset = hasPresentationPlan || HistoryScrollCoordinator.shared.hasPendingExplicitOffset
         let shouldUseContentLayerAnimation = HistoryWindowLifecycleScheduler.shouldUseContentLayerAnimation(
@@ -329,7 +348,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
 
         if HistoryWindowLifecycleScheduler.shouldApplyPresentationStateBeforeAnimation(shouldAnimate: shouldAnimate) {
             applyOpenPresentationState(
-                latestFocusRequest: nil,
+                latestFocusRequest: latestFocusRequest,
                 hadPendingExplicitOffset: hadPendingExplicitOffset,
                 wasVisible: wasVisible,
                 shouldAnimate: shouldAnimate
@@ -358,7 +377,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
             self.renderState.mark("open-animation-complete")
             self.finishShowingWindow(shouldAnimate: shouldAnimate)
             self.applyOpenPresentationState(
-                latestFocusRequest: nil,
+                latestFocusRequest: latestFocusRequest,
                 hadPendingExplicitOffset: hadPendingExplicitOffset,
                 wasVisible: wasVisible,
                 shouldAnimate: shouldAnimate
@@ -665,13 +684,8 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         }
 
         renderState.mark("presentation-recovery-start")
-        if let latestFocusRequest {
-            inputState.requestItemFocus(
-                latestFocusRequest.itemID,
-                resetToAll: true,
-                reason: latestFocusRequest.reason
-            )
-        }
+        // presentationPlan 已在 show() 中通过 requestPresentation 交接；
+        // 此处不再无条件重放旧 latestFocusRequest，避免动画期新复制或手动切换/搜索被抢回旧卡。
         renderState.mark("presentation-scroll-restored")
         if latestFocusRequest == nil,
            !hadPendingExplicitOffset {
@@ -1222,6 +1236,10 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
                 self.inputState.setPreviewActive(false)
                 self.previewState.close()
                 self.close()
+            },
+            ocrOutcome: store.ocrExecutionOutcome(for: item.id),
+            onRetryOCR: { [weak self] in
+                self?.store.retryOCR(for: item.id)
             }
         )
         guard didShowPreview else {

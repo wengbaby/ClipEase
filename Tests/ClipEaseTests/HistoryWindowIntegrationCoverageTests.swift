@@ -75,6 +75,160 @@ import Testing
 }
 
 @MainActor
+@Test func historyWindowHiddenCopyThenShowPreservesNewItemSelectionAndPinnedOffset() async throws {
+    let suiteName = "HistoryWindowHiddenFocusTests-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer {
+        defaults.removePersistentDomain(forName: suiteName)
+        HistoryScrollCoordinator.shared.detachScrollView()
+        HistoryScrollCoordinator.shared.setScope("all", restoreOffset: false)
+    }
+
+    let store = ClipboardHistoryStore(
+        persistence: ClipboardHistoryPersistence(
+            repository: ClipboardPayloadStagingEmptyRepository()
+        ),
+        userDefaults: defaults
+    )
+    for index in 0..<10 {
+        store.addText("seed item \(index)", sourceApp: .clipease)
+    }
+    let pinnedFirst = store.items[0].id
+    let pinnedSecond = store.items[1].id
+    store.togglePinned(for: pinnedFirst)
+    store.togglePinned(for: pinnedSecond)
+    let pinnedCount = store.items.filter(\.isPinned).count
+    #expect(pinnedCount == 2)
+
+    let permission = AccessibilityPermissionState { _ in true }
+    let recording = RecordingController(userDefaults: defaults)
+    let pasteExecutor = PasteExecutor(
+        store: store,
+        permissionState: permission,
+        pasteboard: NSPasteboard(name: .init("HistoryWindowHiddenFocus-\(UUID().uuidString)"))
+    )
+    let menu = AppMenuController(
+        historyStore: store,
+        recordingController: recording,
+        loginItemController: LoginItemController(),
+        ignoredAppSettings: IgnoredAppSettings(userDefaults: defaults),
+        globalShortcutSettings: GlobalShortcutSettings(userDefaults: defaults),
+        accessibilityPermissionState: permission,
+        pasteExecutor: pasteExecutor
+    )
+    let inputState = HistoryWindowInputState()
+    let controller = HistoryWindowController(
+        store: store,
+        pasteExecutor: pasteExecutor,
+        accessibilityPermissionState: permission,
+        recordingController: recording,
+        appMenuController: menu,
+        inputState: inputState,
+        keyboardEventTapBackend: HistoryWindowIntegrationKeyboardBackend(),
+        setOCRInteractiveThrottleActive: { _ in },
+        appearanceSettings: AppearanceSettings(userDefaults: defaults)
+    )
+
+    // 先开窗再关窗，模拟用户滚远后隐藏窗口
+    controller.show(accessibilityAlreadyVerified: true)
+    try await Task.sleep(nanoseconds: 250_000_000)
+    HistoryScrollCoordinator.shared.snapOffsetIfBound(1080, forScope: HistoryGroupSelection.all.storageValue)
+    inputState.dispatch(.close)
+    try await Task.sleep(nanoseconds: 250_000_000)
+
+    // 隐藏期复制新卡片并立刻开窗
+    store.addText("hidden new card", sourceApp: .clipease)
+    let newCard = try #require(store.items.first { $0.text == "hidden new card" })
+    #expect(store.latestItemFocusRequest?.itemID == newCard.id)
+
+    controller.show(accessibilityAlreadyVerified: true)
+    try await Task.sleep(nanoseconds: 350_000_000)
+
+    #expect(inputState.presentationRequest?.plan.selectedID == newCard.id)
+    let expectedOffset = CGFloat(pinnedCount) * HistoryWindowPanelMetrics.itemStride
+    #expect(
+        HistoryPresentationPlanner.leadingOffset(
+            for: newCard.id,
+            orderedIDs: store.items.map(\.id)
+        ) == expectedOffset
+    )
+    controller.hideImmediatelyForAutoPaste()
+    controller.shutdown()
+}
+
+@MainActor
+@Test func historyWindowConsecutiveSearchChangesResetOffsetToZero() async throws {
+    let suiteName = "HistoryWindowConsecutiveSearchTests-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer {
+        defaults.removePersistentDomain(forName: suiteName)
+        HistoryScrollCoordinator.shared.detachScrollView()
+        HistoryScrollCoordinator.shared.setScope("all", restoreOffset: false)
+    }
+
+    let store = ClipboardHistoryStore(
+        persistence: ClipboardHistoryPersistence(
+            repository: ClipboardPayloadStagingEmptyRepository()
+        ),
+        userDefaults: defaults
+    )
+    for index in 0..<25 {
+        store.addText("alpha item \(index)", sourceApp: .clipease)
+    }
+    for index in 0..<10 {
+        store.addText("alpha beta item \(index)", sourceApp: .clipease)
+    }
+
+    let permission = AccessibilityPermissionState { _ in true }
+    let recording = RecordingController(userDefaults: defaults)
+    let pasteExecutor = PasteExecutor(
+        store: store,
+        permissionState: permission,
+        pasteboard: NSPasteboard(name: .init("HistoryWindowConsecutiveSearch-\(UUID().uuidString)"))
+    )
+    let menu = AppMenuController(
+        historyStore: store,
+        recordingController: recording,
+        loginItemController: LoginItemController(),
+        ignoredAppSettings: IgnoredAppSettings(userDefaults: defaults),
+        globalShortcutSettings: GlobalShortcutSettings(userDefaults: defaults),
+        accessibilityPermissionState: permission,
+        pasteExecutor: pasteExecutor
+    )
+    let inputState = HistoryWindowInputState()
+    let controller = HistoryWindowController(
+        store: store,
+        pasteExecutor: pasteExecutor,
+        accessibilityPermissionState: permission,
+        recordingController: recording,
+        appMenuController: menu,
+        inputState: inputState,
+        keyboardEventTapBackend: HistoryWindowIntegrationKeyboardBackend(),
+        setOCRInteractiveThrottleActive: { _ in },
+        appearanceSettings: AppearanceSettings(userDefaults: defaults)
+    )
+
+    controller.show(accessibilityAlreadyVerified: true)
+    try await Task.sleep(nanoseconds: 300_000_000)
+
+    inputState.dispatch(.openSearch)
+    inputState.dispatch(.appendSearchText("alpha"))
+    try await Task.sleep(nanoseconds: 350_000_000)
+
+    // 模拟用户滚动第一轮搜索结果
+    HistoryScrollCoordinator.shared.snapOffsetIfBound(540)
+    try await Task.sleep(nanoseconds: 50_000_000)
+
+    // 连续输入追加搜索词，必须强制回到 offset 0
+    inputState.dispatch(.appendSearchText(" beta"))
+    try await Task.sleep(nanoseconds: 350_000_000)
+    #expect(HistoryScrollCoordinator.shared.currentOffset <= 1.0)
+
+    controller.hideImmediatelyForAutoPaste()
+    controller.shutdown()
+}
+
+@MainActor
 @Test func previewPopoverLaysOutBodyAndMatchingArrowSurface() {
     let item = ClipboardItem.text("preview surface", sourceApp: .clipease)
     let writer = ClipboardWriteCoordinator(

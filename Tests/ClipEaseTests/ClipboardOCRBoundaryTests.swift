@@ -203,6 +203,55 @@ import Testing
     #expect(stalledRecognizer.didFinish)
 }
 
+@Test func extractMatchesCleansURLsDeduplicatesEmailsAndFiltersNonPhoneNumbers() {
+    let sample = """
+    访问 https://example.com/path?a=1）。还有 (https://en.wikipedia.org/wiki/Foo_(bar))!
+    无协议 www.example.org/docs，以及换行 https://example.com/api/
+    v1/users?active=1
+    联系 Admin@Example.com 和 admin@example.com，不要匹配 foo@www.ignored.com
+    日期 2026-12-22 与 2026/12/22，时间 14:30:00，短号 12345，长单号 123456789012345678
+    电话 +86 138-0013-8000 和 010-12345678
+    """
+
+    let match = ClipboardOCRService.extractMatches(from: sample)
+
+    #expect(match.urls.contains("https://example.com/path?a=1"))
+    #expect(match.urls.contains("https://en.wikipedia.org/wiki/Foo_(bar)"))
+    #expect(match.urls.contains("https://www.example.org/docs"))
+    #expect(match.urls.contains("https://example.com/api/v1/users?active=1"))
+    #expect(!match.urls.contains(where: { $0.contains("ignored.com") }))
+
+    #expect(match.emails == ["Admin@Example.com", "foo@www.ignored.com"])
+
+    #expect(match.phoneNumbers.contains("+86 138-0013-8000"))
+    #expect(match.phoneNumbers.contains("010-12345678"))
+    #expect(!match.phoneNumbers.contains("2026-12-22"))
+    #expect(!match.phoneNumbers.contains("2026/12/22"))
+    #expect(!match.phoneNumbers.contains("14:30:00"))
+    #expect(!match.phoneNumbers.contains("12345"))
+    #expect(!match.phoneNumbers.contains("123456789012345678"))
+}
+
+@Test func previewOCRActionURLBuilderEnforcesStrictSchemeAllowlist() {
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .url("https://example.com/a"))?.absoluteString == "https://example.com/a")
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .url("http://example.com"))?.absoluteString == "http://example.com")
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .url("www.example.com/x"))?.absoluteString == "https://www.example.com/x")
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .url("file:///etc/passwd")) == nil)
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .url("javascript:alert(1)")) == nil)
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .url("data:text/html,<script>alert(1)</script>")) == nil)
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .url("applescript://run")) == nil)
+
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .email("user@example.com"))?.absoluteString == "mailto:user@example.com")
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .email("not-an-email")) == nil)
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .email("user@localhost")) == nil)
+
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .phone("+86 138-0013-8000"))?.absoluteString == "tel:+8613800138000")
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .phone("(010) 1234-5678"))?.absoluteString == "tel:01012345678")
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .phone("1234567;foo=bar")) == nil)
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .phone("12345")) == nil)
+    #expect(PreviewOCRActionURLBuilder.safeURL(for: .phone("1234567890123456")) == nil)
+}
+
 private final class ControlledUncooperativeOCRRecognizer: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Void, Never>?

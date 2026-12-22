@@ -280,6 +280,10 @@ actor ClipboardOCRConcurrencyLimiter {
         let waiterID = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: .cancelled)
+                    return
+                }
                 waiters.append(Waiter(id: waiterID, continuation: continuation))
             }
         } onCancel: {

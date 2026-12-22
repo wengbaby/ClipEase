@@ -98,7 +98,23 @@ struct SQLiteClipboardStore: ClipboardHistoryRepository {
                 try database.execute("DELETE FROM clipboard_item_files")
                 try database.execute("DELETE FROM clipboard_items_fts")
                 try database.execute("DELETE FROM clipboard_items_cjk_fts")
+                try SQLiteSearchIndexDAO.clearPinyinTables(in: database)
                 try database.execute("DELETE FROM clipboard_search_index_state")
+                let indexReadyAt = Date().timeIntervalSince1970
+                try database.execute(
+                    """
+                    INSERT OR REPLACE INTO clipboard_search_index_state (key, value, updated_at)
+                    VALUES (?, '1', ?)
+                    """,
+                    values: [.text(SQLiteSearchIndexDAO.cjkIndexReadyStateKey), .double(indexReadyAt)]
+                )
+                try database.execute(
+                    """
+                    INSERT OR REPLACE INTO clipboard_search_index_state (key, value, updated_at)
+                    VALUES (?, '1', ?)
+                    """,
+                    values: [.text(SQLiteSearchIndexDAO.pinyinIndexReadyStateKey), .double(indexReadyAt)]
+                )
                 try database.execute("DELETE FROM clipboard_items")
 
                 for item in items {
@@ -580,7 +596,23 @@ struct SQLiteClipboardStore: ClipboardHistoryRepository {
                 try database.execute("DELETE FROM clipboard_item_files")
                 try database.execute("DELETE FROM clipboard_items_fts")
                 try database.execute("DELETE FROM clipboard_items_cjk_fts")
+                try SQLiteSearchIndexDAO.clearPinyinTables(in: database)
                 try database.execute("DELETE FROM clipboard_search_index_state")
+                let indexReadyAt = Date().timeIntervalSince1970
+                try database.execute(
+                    """
+                    INSERT OR REPLACE INTO clipboard_search_index_state (key, value, updated_at)
+                    VALUES (?, '1', ?)
+                    """,
+                    values: [.text(SQLiteSearchIndexDAO.cjkIndexReadyStateKey), .double(indexReadyAt)]
+                )
+                try database.execute(
+                    """
+                    INSERT OR REPLACE INTO clipboard_search_index_state (key, value, updated_at)
+                    VALUES (?, '1', ?)
+                    """,
+                    values: [.text(SQLiteSearchIndexDAO.pinyinIndexReadyStateKey), .double(indexReadyAt)]
+                )
                 try database.execute("DELETE FROM clipboard_items")
                 try database.execute("DELETE FROM groups")
                 try SQLiteGroupDAO.upsert(groups, in: database)
@@ -759,7 +791,13 @@ struct SQLiteClipboardStore: ClipboardHistoryRepository {
                 WHERE type = 'table' AND name = 'clipboard_items_cjk_fts'
                 """
             ) == 1
-            guard userVersion == Self.currentSchemaVersion, measuredIndexExists, cjkTableExists else {
+            let pinyinMetaExists = SQLiteSchemaManager.hasPinyinMetaTable(in: database)
+            let pinyinFTSExists = SQLiteSchemaManager.hasPinyinFTSTable(in: database)
+            guard userVersion == Self.currentSchemaVersion,
+                  measuredIndexExists,
+                  cjkTableExists,
+                  pinyinMetaExists,
+                  pinyinFTSExists else {
                 database.close()
                 return nil
             }
@@ -919,6 +957,10 @@ struct SQLiteClipboardStore: ClipboardHistoryRepository {
         ) == 1
         if !cjkTableExists {
             try SQLiteSchemaManager.ensureCJKSearchIndexTable(in: database)
+        }
+        if !SQLiteSchemaManager.hasPinyinMetaTable(in: database)
+            || !SQLiteSchemaManager.hasPinyinFTSTable(in: database) {
+            try SQLiteSchemaManager.ensurePinyinSearchIndexTable(in: database)
         }
 
         Self.measuredIndexReadiness.insert(readinessKey)

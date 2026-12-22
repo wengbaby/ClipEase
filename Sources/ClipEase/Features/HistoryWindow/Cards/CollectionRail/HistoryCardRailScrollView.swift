@@ -2,7 +2,7 @@ import AppKit
 import QuartzCore
 
 final class HistoryCardRailScrollView: NSScrollView {
-    private var pendingWheelTargetX: CGFloat?
+    private(set) var pendingWheelTargetX: CGFloat?
     private var wheelAnimationGeneration: UInt64 = 0
 
     override init(frame frameRect: NSRect) {
@@ -52,10 +52,14 @@ final class HistoryCardRailScrollView: NSScrollView {
         verticalScroller?.alphaValue = 0
     }
 
+    func cancelWheelAnimation() {
+        pendingWheelTargetX = nil
+        wheelAnimationGeneration &+= 1
+    }
+
     override func scrollWheel(with event: NSEvent) {
         guard abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) else {
-            pendingWheelTargetX = nil
-            wheelAnimationGeneration &+= 1
+            cancelWheelAnimation()
             super.scrollWheel(with: event)
             return
         }
@@ -87,8 +91,7 @@ final class HistoryCardRailScrollView: NSScrollView {
                 }
             }
         } else {
-            pendingWheelTargetX = nil
-            wheelAnimationGeneration &+= 1
+            cancelWheelAnimation()
             let nextX = min(max(clipView.bounds.minX + delta, 0), maxX)
             clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.minY))
             reflectScrolledClipView(clipView)

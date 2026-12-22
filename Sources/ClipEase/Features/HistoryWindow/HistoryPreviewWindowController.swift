@@ -6,10 +6,10 @@ import SwiftUI
 final class HistoryPreviewWindowController {
     private let clipboardWriter: ClipboardWriteCoordinator
     private var panel: NSPanel?
-    private var outsideClickMonitor: Any?
-    private var localOutsideClickMonitor: Any?
-    private var escapeKeyMonitor: Any?
-    private var detachedEscapeKeyMonitor: Any?
+    nonisolated(unsafe) private var outsideClickMonitor: Any?
+    nonisolated(unsafe) private var localOutsideClickMonitor: Any?
+    nonisolated(unsafe) private var escapeKeyMonitor: Any?
+    nonisolated(unsafe) private var detachedEscapeKeyMonitor: Any?
     private var contentLoadTask: Task<Void, Never>?
     private var contentConfiguration: PreviewContentConfiguration?
     private var isContentReady = false
@@ -33,6 +33,21 @@ final class HistoryPreviewWindowController {
 
     init(clipboardWriter: ClipboardWriteCoordinator) {
         self.clipboardWriter = clipboardWriter
+    }
+
+    deinit {
+        if let outsideClickMonitor {
+            NSEvent.removeMonitor(outsideClickMonitor)
+        }
+        if let localOutsideClickMonitor {
+            NSEvent.removeMonitor(localOutsideClickMonitor)
+        }
+        if let escapeKeyMonitor {
+            NSEvent.removeMonitor(escapeKeyMonitor)
+        }
+        if let detachedEscapeKeyMonitor {
+            NSEvent.removeMonitor(detachedEscapeKeyMonitor)
+        }
     }
 
     var frame: CGRect? {
@@ -60,6 +75,71 @@ final class HistoryPreviewWindowController {
         return detachedPanels.values.contains { $0.isVisible && $0.isKeyWindow }
     }
 
+    static func effectiveOCRMatch(for item: ClipboardItem) -> ClipboardOCRMatch? {
+        guard !item.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !item.ocrEmails.isEmpty
+            || !item.ocrPhoneNumbers.isEmpty
+            || !item.ocrURLs.isEmpty else {
+            return nil
+        }
+        return ClipboardOCRMatch(
+            text: item.ocrText,
+            emails: item.ocrEmails,
+            phoneNumbers: item.ocrPhoneNumbers,
+            urls: item.ocrURLs,
+            textRegions: item.ocrTextRegions
+        )
+    }
+
+    func updateOCRIfShowing(
+        item: ClipboardItem,
+        ocrOutcome: ClipboardOCRExecutionOutcome? = nil,
+        onRetryOCR: (() -> Void)? = nil
+    ) {
+        guard let panel,
+              panel.isVisible,
+              !isAttachedClosing,
+              let configuration = contentConfiguration,
+              configuration.item.id == item.id else {
+            return
+        }
+        let nextOCRResult = Self.effectiveOCRMatch(for: item)
+        guard configuration.ocrResult != nextOCRResult
+            || configuration.item.ocrStatus != item.ocrStatus
+            || configuration.ocrOutcome != ocrOutcome else {
+            return
+        }
+        let nextScreenFrame = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? panel.frame
+        let nextSize = previewSize(
+            for: item,
+            screenFrame: nextScreenFrame,
+            ocrResult: nextOCRResult,
+            ocrOutcome: ocrOutcome
+        )
+        let anchorScreenPoint = CGPoint(
+            x: panel.frame.minX + configuration.arrowX,
+            y: panel.frame.minY - arrowGap
+        )
+        let placement = HistoryPreviewPlacementPolicy.placement(
+            anchorScreenPoint: anchorScreenPoint,
+            screenFrame: nextScreenFrame,
+            size: nextSize
+        )
+        let updatedConfiguration = configuration.withOCR(
+            item: item,
+            ocrResult: nextOCRResult,
+            ocrOutcome: ocrOutcome,
+            onRetryOCR: onRetryOCR ?? configuration.onRetryOCR,
+            arrowX: placement.arrowX,
+            size: nextSize
+        )
+        contentConfiguration = updatedConfiguration
+        if nextSize != configuration.size {
+            panel.setFrame(placement.frame, display: true, animate: false)
+        }
+        renderPreviewContent(panel: panel)
+    }
+
     @discardableResult
     func show(
         item: ClipboardItem,
@@ -74,9 +154,17 @@ final class HistoryPreviewWindowController {
         onCopyPath: @escaping () -> Void,
         onCopyRGB: @escaping () -> Void,
         onClose: @escaping () -> Void,
-        onDetach: @escaping () -> Void
+        onDetach: @escaping () -> Void,
+        ocrOutcome: ClipboardOCRExecutionOutcome? = nil,
+        onRetryOCR: (() -> Void)? = nil
     ) -> Bool {
-        let size = previewSize(for: item, screenFrame: screenFrame)
+        let ocrResult = Self.effectiveOCRMatch(for: item)
+        let size = previewSize(
+            for: item,
+            screenFrame: screenFrame,
+            ocrResult: ocrResult,
+            ocrOutcome: ocrOutcome
+        )
         let placement = HistoryPreviewPlacementPolicy.placement(
             anchorScreenPoint: anchorScreenPoint,
             screenFrame: screenFrame,
@@ -89,13 +177,33 @@ final class HistoryPreviewWindowController {
         let isAlreadyVisible = panel.isVisible
         let frame = attachedFrame
         attachedAnimationAnchorX = min(max(arrowX / max(size.width, 1), 0.08), 0.92)
-        let ocrResult = ClipboardOCRMatch(
-            text: item.ocrText,
-            emails: item.ocrEmails,
-            phoneNumbers: item.ocrPhoneNumbers,
-            urls: item.ocrURLs,
-            textRegions: item.ocrTextRegions
-        )
+        if isAlreadyVisible,
+           !isAttachedClosing,
+           isContentReady,
+           let existing = contentConfiguration,
+           existing.item.id == item.id {
+            contentConfiguration = PreviewContentConfiguration(
+                item: item,
+                ocrResult: ocrResult,
+                ocrOutcome: ocrOutcome,
+                arrowX: arrowX,
+                size: size,
+                onCopy: onCopy,
+                onOpen: onOpen,
+                onReveal: onReveal,
+                onCopyURL: onCopyURL,
+                onCopyMarkdown: onCopyMarkdown,
+                onCopyPath: onCopyPath,
+                onCopyRGB: onCopyRGB,
+                onClose: onClose,
+                onDetach: onDetach,
+                onRetryOCR: onRetryOCR
+            )
+            self.parentWindow = parentWindow
+            panel.setFrame(frame, display: true, animate: false)
+            renderPreviewContent(panel: panel)
+            return panel.isVisible
+        }
         self.panel = panel
         self.parentWindow = parentWindow
         contentLoadTask?.cancel()
@@ -104,6 +212,7 @@ final class HistoryPreviewWindowController {
         contentConfiguration = PreviewContentConfiguration(
             item: item,
             ocrResult: ocrResult,
+            ocrOutcome: ocrOutcome,
             arrowX: arrowX,
             size: size,
             onCopy: onCopy,
@@ -114,7 +223,8 @@ final class HistoryPreviewWindowController {
             onCopyPath: onCopyPath,
             onCopyRGB: onCopyRGB,
             onClose: onClose,
-            onDetach: onDetach
+            onDetach: onDetach,
+            onRetryOCR: onRetryOCR
         )
         configureAttachedPanel(panel)
         detachPanelFromParent(panel)
@@ -515,27 +625,32 @@ final class HistoryPreviewWindowController {
         onClose: @escaping () -> Void,
         onDetachDrag: @escaping () -> PreviewHeaderDragCompletion?
     ) {
-        panel.contentView = NSHostingView(
-            rootView: HistoryPreviewPopoverView(
-                item: configuration.item,
-                ocrResult: configuration.ocrResult,
-                arrowX: configuration.arrowX,
-                size: configuration.size,
-                showsArrow: showsArrow,
-                isContentReady: isContentReady,
-                onClose: onClose,
-                onCopy: configuration.onCopy,
-                onOpen: configuration.onOpen,
-                onReveal: configuration.onReveal,
-                onCopyURL: configuration.onCopyURL,
-                onCopyMarkdown: configuration.onCopyMarkdown,
-                onCopyPath: configuration.onCopyPath,
-                onCopyRGB: configuration.onCopyRGB,
-                onDetachDrag: onDetachDrag,
-                clipboardWriter: clipboardWriter
-            )
-            .preferredColorScheme(AppearanceSettings.shared.preferredColorScheme)
+        let rootView = HistoryPreviewPopoverView(
+            item: configuration.item,
+            ocrResult: configuration.ocrResult,
+            arrowX: configuration.arrowX,
+            size: configuration.size,
+            showsArrow: showsArrow,
+            isContentReady: isContentReady,
+            onClose: onClose,
+            onCopy: configuration.onCopy,
+            onOpen: configuration.onOpen,
+            onReveal: configuration.onReveal,
+            onCopyURL: configuration.onCopyURL,
+            onCopyMarkdown: configuration.onCopyMarkdown,
+            onCopyPath: configuration.onCopyPath,
+            onCopyRGB: configuration.onCopyRGB,
+            onDetachDrag: onDetachDrag,
+            clipboardWriter: clipboardWriter,
+            ocrStatus: configuration.item.ocrStatus,
+            ocrOutcome: configuration.ocrOutcome,
+            onRetryOCR: configuration.onRetryOCR
         )
+        if let hostingView = panel.contentView as? NSHostingView<HistoryPreviewPopoverView> {
+            hostingView.rootView = rootView
+        } else {
+            panel.contentView = NSHostingView(rootView: rootView)
+        }
     }
 
     private func scheduleContentLoad(
@@ -556,7 +671,7 @@ final class HistoryPreviewWindowController {
                   self.contentConfiguration?.item.id == item.id,
                   self.contentConfiguration?.arrowX == arrowX,
                   self.contentConfiguration?.size == size,
-                  self.contentConfiguration?.ocrResult?.text == ocrResult?.text else {
+                  self.contentConfiguration?.ocrResult == ocrResult else {
                 return
             }
 
@@ -641,7 +756,6 @@ final class HistoryPreviewWindowController {
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         configuration.onDetach()
-        finishDetachedPreviewDrag(panel: panel, configuration: configuration)
     }
 
     private func dragDetachedPreview(_ panel: NSPanel) -> PreviewHeaderDragCompletion {
@@ -698,15 +812,6 @@ final class HistoryPreviewWindowController {
             if event.type == .leftMouseDragged {
                 movePanelToCurrentMouse()
             }
-        }
-    }
-
-    private func finishDetachedPreviewDrag(panel: NSPanel, configuration: PreviewContentConfiguration) {
-        let panelID = ObjectIdentifier(panel)
-        guard let retainedPanel = self.detachedPanels[panelID],
-              retainedPanel === panel,
-              panel.isVisible else {
-            return
         }
     }
 
@@ -813,9 +918,19 @@ final class HistoryPreviewWindowController {
         return nil
     }
 
-    private func previewSize(for item: ClipboardItem, screenFrame: CGRect) -> CGSize {
+    private func previewSize(
+        for item: ClipboardItem,
+        screenFrame: CGRect,
+        ocrResult: ClipboardOCRMatch?,
+        ocrOutcome: ClipboardOCRExecutionOutcome?
+    ) -> CGSize {
         let contentLimit = contentSizeLimit(for: screenFrame)
-        let chromeHeight: CGFloat = 86
+        let chromeHeight = PreviewOCRChromeMetrics.totalChromeHeight(
+            item: item,
+            ocrResult: ocrResult,
+            ocrStatus: item.ocrStatus,
+            ocrOutcome: ocrOutcome
+        )
         let maxWindowSize = CGSize(
             width: min(contentLimit.width, screenFrame.width - horizontalMargin * 2),
             height: min(contentLimit.height + chromeHeight, screenFrame.height - 130)
@@ -948,6 +1063,7 @@ enum HistoryPreviewDetachedFramePolicy {
 private struct PreviewContentConfiguration {
     let item: ClipboardItem
     let ocrResult: ClipboardOCRMatch?
+    let ocrOutcome: ClipboardOCRExecutionOutcome?
     let arrowX: CGFloat
     let size: CGSize
     let onCopy: () -> Void
@@ -959,11 +1075,13 @@ private struct PreviewContentConfiguration {
     let onCopyRGB: () -> Void
     let onClose: () -> Void
     let onDetach: () -> Void
+    let onRetryOCR: (() -> Void)?
 
     func withArrowX(_ arrowX: CGFloat) -> PreviewContentConfiguration {
         PreviewContentConfiguration(
             item: item,
             ocrResult: ocrResult,
+            ocrOutcome: ocrOutcome,
             arrowX: arrowX,
             size: size,
             onCopy: onCopy,
@@ -974,7 +1092,35 @@ private struct PreviewContentConfiguration {
             onCopyPath: onCopyPath,
             onCopyRGB: onCopyRGB,
             onClose: onClose,
-            onDetach: onDetach
+            onDetach: onDetach,
+            onRetryOCR: onRetryOCR
+        )
+    }
+
+    func withOCR(
+        item: ClipboardItem,
+        ocrResult: ClipboardOCRMatch?,
+        ocrOutcome: ClipboardOCRExecutionOutcome?,
+        onRetryOCR: (() -> Void)?,
+        arrowX: CGFloat,
+        size: CGSize
+    ) -> PreviewContentConfiguration {
+        PreviewContentConfiguration(
+            item: item,
+            ocrResult: ocrResult,
+            ocrOutcome: ocrOutcome,
+            arrowX: arrowX,
+            size: size,
+            onCopy: onCopy,
+            onOpen: onOpen,
+            onReveal: onReveal,
+            onCopyURL: onCopyURL,
+            onCopyMarkdown: onCopyMarkdown,
+            onCopyPath: onCopyPath,
+            onCopyRGB: onCopyRGB,
+            onClose: onClose,
+            onDetach: onDetach,
+            onRetryOCR: onRetryOCR
         )
     }
 }

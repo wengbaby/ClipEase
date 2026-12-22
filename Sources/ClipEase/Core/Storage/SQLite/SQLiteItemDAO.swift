@@ -73,13 +73,22 @@ enum SQLiteItemDAO {
             return []
         }
 
-        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
-        let items = try loadItems(
-            in: database,
-            whereSQL: "clipboard_items.id IN (\(placeholders))",
-            values: ids.map { .text($0.uuidString) },
-            orderSQL: nil
-        )
+        var items: [ClipboardItem] = []
+        items.reserveCapacity(ids.count)
+        var startIndex = 0
+        while startIndex < ids.count {
+            let endIndex = min(startIndex + queryBatchSize, ids.count)
+            let batch = ids[startIndex..<endIndex]
+            let placeholders = placeholders(count: batch.count)
+            let batchItems = try loadItems(
+                in: database,
+                whereSQL: "clipboard_items.id IN (\(placeholders))",
+                values: batch.map { .text($0.uuidString) },
+                orderSQL: nil
+            )
+            items.append(contentsOf: batchItems)
+            startIndex = endIndex
+        }
         let orderByID = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, $0.offset) })
         return items.sorted {
             (orderByID[$0.id] ?? Int.max) < (orderByID[$1.id] ?? Int.max)
@@ -325,7 +334,11 @@ enum SQLiteItemDAO {
             try insertFileReference(fileReference, itemID: item.id, in: database)
         }
 
-        if item.ocrStatus != .none || !item.ocrText.isEmpty {
+        if item.ocrStatus != .none
+            || !item.ocrText.isEmpty
+            || !item.ocrEmails.isEmpty
+            || !item.ocrPhoneNumbers.isEmpty
+            || !item.ocrURLs.isEmpty {
             try insertOCRResult(item, in: database)
         }
     }
@@ -830,31 +843,32 @@ enum SQLiteItemDAO {
             return [:]
         }
 
-        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
-        let rows = try database.query(
-            """
-            SELECT item_id, asset_type, file_name, width, height
-            FROM item_assets
-            WHERE item_id IN (\(placeholders))
-            ORDER BY created_at ASC
-            """,
-            values: ids.map { .text($0.uuidString) }
-        )
-
         var assetsByItemID: [UUID: [SQLiteAssetRow]] = [:]
-        for row in rows {
-            guard let itemID = UUID(uuidString: row.requiredText("item_id")) else {
-                continue
-            }
-
-            assetsByItemID[itemID, default: []].append(
-                SQLiteAssetRow(
-                    type: row.requiredText("asset_type"),
-                    fileName: row.requiredText("file_name"),
-                    width: row.optionalInt("width"),
-                    height: row.optionalInt("height")
-                )
+        for batch in uuidStringBatches(ids) {
+            let placeholders = placeholders(count: batch.count)
+            let rows = try database.query(
+                """
+                SELECT item_id, asset_type, file_name, width, height
+                FROM item_assets
+                WHERE item_id IN (\(placeholders))
+                ORDER BY created_at ASC
+                """,
+                values: batch.map(SQLiteValue.text)
             )
+            for row in rows {
+                guard let itemID = UUID(uuidString: row.requiredText("item_id")) else {
+                    continue
+                }
+
+                assetsByItemID[itemID, default: []].append(
+                    SQLiteAssetRow(
+                        type: row.requiredText("asset_type"),
+                        fileName: row.requiredText("file_name"),
+                        width: row.optionalInt("width"),
+                        height: row.optionalInt("height")
+                    )
+                )
+            }
         }
 
         return assetsByItemID
@@ -938,45 +952,46 @@ enum SQLiteItemDAO {
             return [:]
         }
 
-        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
-        let rows = try database.query(
-            """
-            SELECT
-                id, item_id, display_order, file_path, file_name, file_extension,
-                uti_or_content_type, byte_size, modified_at, is_directory, is_alias,
-                path_status, last_checked_at, created_at
-            FROM clipboard_item_files
-            WHERE item_id IN (\(placeholders))
-            ORDER BY item_id ASC, display_order ASC, created_at ASC
-            """,
-            values: ids.map { .text($0.uuidString) }
-        )
-
         var referencesByItemID: [UUID: [ClipboardFileReference]] = [:]
-        for row in rows {
-            guard let id = UUID(uuidString: row.requiredText("id")),
-                  let itemID = UUID(uuidString: row.requiredText("item_id")) else {
-                continue
-            }
-
-            referencesByItemID[itemID, default: []].append(
-                ClipboardFileReference(
-                    id: id,
-                    itemID: itemID,
-                    orderIndex: row.requiredInt("display_order"),
-                    path: row.requiredText("file_path"),
-                    displayName: row.requiredText("file_name"),
-                    fileExtension: row.optionalText("file_extension"),
-                    contentType: row.optionalText("uti_or_content_type"),
-                    fileSize: row.optionalInt("byte_size"),
-                    modifiedAt: row.optionalDouble("modified_at").map(Date.init(timeIntervalSince1970:)),
-                    isDirectory: row.requiredBool("is_directory"),
-                    isAlias: row.requiredBool("is_alias"),
-                    pathStatus: ClipboardFilePathStatus(rawValue: row.requiredText("path_status")) ?? .unknown,
-                    lastCheckedAt: row.optionalDouble("last_checked_at").map(Date.init(timeIntervalSince1970:)),
-                    createdAt: Date(timeIntervalSince1970: row.requiredDouble("created_at"))
-                )
+        for batch in uuidStringBatches(ids) {
+            let placeholders = placeholders(count: batch.count)
+            let rows = try database.query(
+                """
+                SELECT
+                    id, item_id, display_order, file_path, file_name, file_extension,
+                    uti_or_content_type, byte_size, modified_at, is_directory, is_alias,
+                    path_status, last_checked_at, created_at
+                FROM clipboard_item_files
+                WHERE item_id IN (\(placeholders))
+                ORDER BY item_id ASC, display_order ASC, created_at ASC
+                """,
+                values: batch.map(SQLiteValue.text)
             )
+            for row in rows {
+                guard let id = UUID(uuidString: row.requiredText("id")),
+                      let itemID = UUID(uuidString: row.requiredText("item_id")) else {
+                    continue
+                }
+
+                referencesByItemID[itemID, default: []].append(
+                    ClipboardFileReference(
+                        id: id,
+                        itemID: itemID,
+                        orderIndex: row.requiredInt("display_order"),
+                        path: row.requiredText("file_path"),
+                        displayName: row.requiredText("file_name"),
+                        fileExtension: row.optionalText("file_extension"),
+                        contentType: row.optionalText("uti_or_content_type"),
+                        fileSize: row.optionalInt("byte_size"),
+                        modifiedAt: row.optionalDouble("modified_at").map(Date.init(timeIntervalSince1970:)),
+                        isDirectory: row.requiredBool("is_directory"),
+                        isAlias: row.requiredBool("is_alias"),
+                        pathStatus: ClipboardFilePathStatus(rawValue: row.requiredText("path_status")) ?? .unknown,
+                        lastCheckedAt: row.optionalDouble("last_checked_at").map(Date.init(timeIntervalSince1970:)),
+                        createdAt: Date(timeIntervalSince1970: row.requiredDouble("created_at"))
+                    )
+                )
+            }
         }
 
         return referencesByItemID
@@ -987,29 +1002,30 @@ enum SQLiteItemDAO {
             return [:]
         }
 
-        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
-        let rows = try database.query(
-            """
-            SELECT group_id, item_id, created_at, sort_order
-            FROM group_items
-            WHERE item_id IN (\(placeholders))
-            ORDER BY created_at DESC
-            """,
-            values: ids.map { .text($0.uuidString) }
-        )
-
         var groupedItems: [UUID: SQLiteGroupItemRow] = [:]
-        for row in rows {
-            guard let itemID = UUID(uuidString: row.requiredText("item_id")),
-                  let groupID = UUID(uuidString: row.requiredText("group_id")) else {
-                continue
-            }
-
-            groupedItems[itemID] = SQLiteGroupItemRow(
-                groupID: groupID,
-                createdAt: Date(timeIntervalSince1970: row.requiredDouble("created_at")),
-                sortOrder: row.requiredInt("sort_order")
+        for batch in uuidStringBatches(ids) {
+            let placeholders = placeholders(count: batch.count)
+            let rows = try database.query(
+                """
+                SELECT group_id, item_id, created_at, sort_order
+                FROM group_items
+                WHERE item_id IN (\(placeholders))
+                ORDER BY created_at DESC
+                """,
+                values: batch.map(SQLiteValue.text)
             )
+            for row in rows {
+                guard let itemID = UUID(uuidString: row.requiredText("item_id")),
+                      let groupID = UUID(uuidString: row.requiredText("group_id")) else {
+                    continue
+                }
+
+                groupedItems[itemID] = SQLiteGroupItemRow(
+                    groupID: groupID,
+                    createdAt: Date(timeIntervalSince1970: row.requiredDouble("created_at")),
+                    sortOrder: row.requiredInt("sort_order")
+                )
+            }
         }
 
         return groupedItems
@@ -1020,34 +1036,35 @@ enum SQLiteItemDAO {
             return [:]
         }
 
-        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
-        let rows = try database.query(
-            """
-            SELECT
-                item_id, status, recognized_text, emails, phone_numbers,
-                urls, text_regions, updated_at
-            FROM item_ocr_results
-            WHERE item_id IN (\(placeholders))
-            """,
-            values: ids.map { .text($0.uuidString) }
-        )
-
         var results: [UUID: SQLiteOCRResultRow] = [:]
-        results.reserveCapacity(rows.count)
-        for row in rows {
-            guard let itemID = UUID(uuidString: row.requiredText("item_id")) else {
-                continue
-            }
-
-            results[itemID] = SQLiteOCRResultRow(
-                status: ClipboardOCRStatus(rawValue: row.requiredText("status")) ?? .none,
-                text: row.requiredText("recognized_text"),
-                emails: SQLiteRowMapper.decodeList(row.requiredText("emails")),
-                phoneNumbers: SQLiteRowMapper.decodeList(row.requiredText("phone_numbers")),
-                urls: SQLiteRowMapper.decodeList(row.requiredText("urls")),
-                textRegions: SQLiteRowMapper.decodeRegions(row.optionalText("text_regions") ?? ""),
-                updatedAt: row.optionalDouble("updated_at").map(Date.init(timeIntervalSince1970:))
+        results.reserveCapacity(ids.count)
+        for batch in uuidStringBatches(ids) {
+            let placeholders = placeholders(count: batch.count)
+            let rows = try database.query(
+                """
+                SELECT
+                    item_id, status, recognized_text, emails, phone_numbers,
+                    urls, text_regions, updated_at
+                FROM item_ocr_results
+                WHERE item_id IN (\(placeholders))
+                """,
+                values: batch.map(SQLiteValue.text)
             )
+            for row in rows {
+                guard let itemID = UUID(uuidString: row.requiredText("item_id")) else {
+                    continue
+                }
+
+                results[itemID] = SQLiteOCRResultRow(
+                    status: ClipboardOCRStatus(rawValue: row.requiredText("status")) ?? .none,
+                    text: row.requiredText("recognized_text"),
+                    emails: SQLiteRowMapper.decodeList(row.requiredText("emails")),
+                    phoneNumbers: SQLiteRowMapper.decodeList(row.requiredText("phone_numbers")),
+                    urls: SQLiteRowMapper.decodeList(row.requiredText("urls")),
+                    textRegions: SQLiteRowMapper.decodeRegions(row.optionalText("text_regions") ?? ""),
+                    updatedAt: row.optionalDouble("updated_at").map(Date.init(timeIntervalSince1970:))
+                )
+            }
         }
 
         return results

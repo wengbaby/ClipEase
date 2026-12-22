@@ -229,17 +229,10 @@ struct ClipboardPayloadImporter: Sendable {
                     }
                     let stagedData = try stagedPayload.readData()
                     beforeRichTextParse()
-                    guard let attributedString = Self.attributedString(
-                        from: stagedData,
-                        documentType: .html
+                    guard let plainText = Self.nonEmptyFallback(
+                        Self.extractPlainText(fromHTMLData: stagedData)
                     ),
-                    let plainText = Self.nonEmptyFallback(attributedString.string),
-                    let rtfData = try? attributedString.data(
-                        from: NSRange(location: 0, length: attributedString.length),
-                        documentAttributes: [
-                            .documentType: NSAttributedString.DocumentType.rtf
-                        ]
-                    ),
+                    let rtfData = try? Self.rtfData(forPlainText: plainText),
                     rtfData.count <= limits.maximumRichTextOutputBytes else {
                         try Task.checkCancellation()
                         let placeholder = fallback ?? Self.richTextPlaceholder(
@@ -726,7 +719,7 @@ struct ClipboardPayloadImporter: Sendable {
             guard data.count <= limits.maximumHTMLInputBytes else {
                 throw ClipboardPayloadImportError.htmlInputTooLarge
             }
-            guard let attributedString = attributedString(from: data, documentType: .html) else {
+            guard let plainText = nonEmptyFallback(extractPlainText(fromHTMLData: data)) else {
                 guard let fallbackPlainText,
                       !fallbackPlainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     return nil
@@ -734,18 +727,102 @@ struct ClipboardPayloadImporter: Sendable {
                 return ClipboardRichTextImportResult(data: Data(), plainText: fallbackPlainText)
             }
 
-            let plainText = attributedString.string
-            guard !plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let rtfData = try? attributedString.data(
-                    from: NSRange(location: 0, length: attributedString.length),
-                    documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
-                  ) else {
+            guard let rtfData = try? rtfData(forPlainText: plainText) else {
                 return nil
             }
             guard rtfData.count <= limits.maximumRichTextOutputBytes else {
                 throw ClipboardPayloadImportError.richTextOutputTooLarge
             }
             return ClipboardRichTextImportResult(data: rtfData, plainText: plainText)
+        }
+    }
+
+    static func extractPlainText(fromHTMLData data: Data) -> String? {
+        guard let rawHTML = String(data: data, encoding: .utf8), !rawHTML.isEmpty else {
+            return nil
+        }
+        var text = rawHTML
+        text = text.replacingOccurrences(
+            of: #"(?is)<!--.*?-->"#,
+            with: "",
+            options: .regularExpression
+        )
+        text = text.replacingOccurrences(
+            of: #"(?is)<(script|style)\b[^>]*>.*?</\1\s*>"#,
+            with: "",
+            options: .regularExpression
+        )
+        text = text.replacingOccurrences(
+            of: #"(?i)<br\s*/?>"#,
+            with: "\n",
+            options: .regularExpression
+        )
+        text = text.replacingOccurrences(
+            of: #"(?i)</(?:p|div|li|tr|h[1-6]|blockquote|pre|section|article|header|footer|nav|aside)\s*>"#,
+            with: "\n",
+            options: .regularExpression
+        )
+        text = text.replacingOccurrences(
+            of: #"<[^>]+>"#,
+            with: "",
+            options: .regularExpression
+        )
+        text = decodeHTMLEntities(in: text)
+
+        let normalizedLines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let cleaned = normalizedLines
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func decodeHTMLEntities(in string: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"&(?:#[xX][0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);"#
+        ) else {
+            return string
+        }
+        let nsString = string as NSString
+        let matches = regex.matches(in: string, range: NSRange(location: 0, length: nsString.length))
+        guard !matches.isEmpty else {
+            return string
+        }
+        let mutable = NSMutableString(string: string)
+        for match in matches.reversed() {
+            let entity = nsString.substring(with: match.range)
+            if let replacement = decodeSingleHTMLEntity(entity) {
+                mutable.replaceCharacters(in: match.range, with: replacement)
+            }
+        }
+        return mutable as String
+    }
+
+    private static func decodeSingleHTMLEntity(_ entity: String) -> String? {
+        switch entity {
+        case "&amp;": return "&"
+        case "&lt;": return "<"
+        case "&gt;": return ">"
+        case "&quot;": return "\""
+        case "&#39;", "&apos;": return "'"
+        case "&nbsp;": return " "
+        default:
+            if entity.hasPrefix("&#x") || entity.hasPrefix("&#X") {
+                let hex = entity.dropFirst(3).dropLast()
+                if let codePoint = UInt32(hex, radix: 16), let scalar = Unicode.Scalar(codePoint) {
+                    return String(scalar)
+                }
+            } else if entity.hasPrefix("&#") {
+                let decimal = entity.dropFirst(2).dropLast()
+                if let codePoint = UInt32(decimal, radix: 10), let scalar = Unicode.Scalar(codePoint) {
+                    return String(scalar)
+                }
+            }
+            return nil
         }
     }
 

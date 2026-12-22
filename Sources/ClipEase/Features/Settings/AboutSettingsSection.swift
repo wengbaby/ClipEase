@@ -1,7 +1,10 @@
 import SwiftUI
 
-private struct SupportQRCodeAssets {
-    private func supportQRCode(
+@MainActor
+private enum SupportQRCodeAssets {
+    private static var imageCache: [String: NSImage] = [:]
+
+    static func supportQRCode(
         name: String,
         extensionName: String,
         missingTitle: String,
@@ -31,41 +34,31 @@ private struct SupportQRCodeAssets {
         }
     }
 
-    static func supportQRCode(
-        name: String,
-        extensionName: String,
-        missingTitle: String,
-        cropRect: CGRect,
-        borderColor: Color,
-        size: CGFloat
-    ) -> some View {
-        Self().supportQRCode(
-            name: name,
-            extensionName: extensionName,
-            missingTitle: missingTitle,
-            cropRect: cropRect,
-            borderColor: borderColor,
-            size: size
-        )
-    }
+    private static func supportImage(name: String, extensionName: String, cropRect: CGRect) -> NSImage? {
+        let cacheKey = "\(name).\(extensionName)|\(cropRect.origin.x),\(cropRect.origin.y),\(cropRect.width),\(cropRect.height)"
+        if let cached = imageCache[cacheKey] {
+            return cached
+        }
 
-    private func supportImage(name: String, extensionName: String, cropRect: CGRect) -> NSImage? {
         guard let url = Bundle.main.url(
             forResource: name,
             withExtension: extensionName,
             subdirectory: "Support"
-        ) else {
+        ),
+              let image = NSImage(contentsOf: url) else {
             return nil
         }
 
-        guard let image = NSImage(contentsOf: url),
-              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let croppedImage = cgImage.cropping(to: cropRect) else {
-            return NSImage(contentsOf: url)
+        let resolved: NSImage
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           let croppedImage = cgImage.cropping(to: cropRect) {
+            resolved = NSImage(cgImage: croppedImage, size: NSSize(width: cropRect.width, height: cropRect.height))
+        } else {
+            resolved = image
         }
 
-        let size = NSSize(width: cropRect.width, height: cropRect.height)
-        return NSImage(cgImage: croppedImage, size: size)
+        imageCache[cacheKey] = resolved
+        return resolved
     }
 }
 

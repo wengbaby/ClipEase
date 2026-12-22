@@ -389,3 +389,67 @@ func storeRemoveItemFromGroupUpdatesInMemoryItemsAndNotifies() async {
     cancellable.cancel()
     _ = await store.makeTerminationDrainHandle().drain()
 }
+
+@Test @MainActor
+func storeImportBackupMapsSameNameGroupAndSkipsExpiredItems() async {
+    let existingGroup = ClipboardGroup.makeDefault(name: "Work", sortOrder: 0)
+    let repository = StoreNarrowMutationRecordingRepository(
+        snapshot: ClipboardHistorySnapshot(items: [], groups: [existingGroup])
+    )
+    let persistence = ClipboardHistoryPersistence(repository: repository)
+    let defaults = makeStoreNarrowMutationDefaults()
+    defaults.set(HistoryRetentionPolicy.sevenDays.rawValue, forKey: "history.retentionPolicy")
+    defer { defaults.removePersistentDomain(forName: defaultsSuiteName(defaults)) }
+
+    let store = ClipboardHistoryStore(
+        persistence: persistence,
+        userDefaults: defaults,
+        externalCopyFeedback: { _ in }
+    )
+
+    // 同名不同 UUID 备份分组
+    let backupGroup = ClipboardGroup.makeDefault(name: "work", sortOrder: 0)
+    var groupedImport = ClipboardItem.text("mapped group item", sourceApp: .clipease)
+    groupedImport.groupID = backupGroup.id
+    groupedImport.groupedAt = groupedImport.createdAt
+
+    // 过期未分组未置顶项，应被预先过滤
+    let expiredImport = ClipboardItem.debugText(
+        "expired item",
+        createdAt: Date().addingTimeInterval(-30 * 24 * 60 * 60),
+        sourceApp: .clipease
+    )
+
+    let importedCount = store.importBackupItems([groupedImport, expiredImport], groups: [backupGroup])
+    #expect(importedCount == 1)
+    #expect(store.item(with: groupedImport.id)?.groupID == existingGroup.id)
+    #expect(store.item(with: expiredImport.id) == nil)
+    _ = await store.makeTerminationDrainHandle().drain()
+}
+
+@Test @MainActor
+func storeReimportingDeletedUUIDClearsPendingDeletedTombstone() async {
+    let original = ClipboardItem.text("reimport me", sourceApp: .clipease)
+    let repository = StoreNarrowMutationRecordingRepository(
+        snapshot: ClipboardHistorySnapshot(items: [original], groups: [])
+    )
+    let persistence = ClipboardHistoryPersistence(repository: repository)
+    let defaults = makeStoreNarrowMutationDefaults()
+    defer { defaults.removePersistentDomain(forName: defaultsSuiteName(defaults)) }
+
+    let store = ClipboardHistoryStore(
+        persistence: persistence,
+        userDefaults: defaults,
+        externalCopyFeedback: { _ in }
+    )
+
+    store.deleteItem(with: original.id)
+    #expect(store.item(with: original.id) == nil)
+
+    #expect(store.importItems([original]) == 1)
+    #expect(store.item(with: original.id) != nil)
+
+    let result = await store.makeTerminationDrainHandle().drain()
+    #expect(!result.requiresFullResync)
+    #expect(repository.persistedSnapshot.items.contains { $0.id == original.id })
+}

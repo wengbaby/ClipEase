@@ -15,6 +15,7 @@ struct SQLiteSearchIDPage: Equatable, Sendable {
 
 enum SQLiteSearchIndexDAO {
     static let cjkIndexReadyStateKey = "cjk_index_ready"
+    static let pinyinIndexReadyStateKey = "pinyin_index_ready"
     static let searchIndexDirtyStateKey = "search_index_dirty"
 
     static func isCJKIndexReady(in database: SQLiteDatabase) -> Bool {
@@ -23,6 +24,23 @@ enum SQLiteSearchIndexDAO {
             values: [.text(cjkIndexReadyStateKey)]
         )
         return (count ?? 0) > 0
+    }
+
+    static func isPinyinIndexReady(in database: SQLiteDatabase) -> Bool {
+        let count = try? database.queryInt(
+            "SELECT COUNT(*) FROM clipboard_search_index_state WHERE key = ? AND value = '1'",
+            values: [.text(pinyinIndexReadyStateKey)]
+        )
+        return (count ?? 0) > 0
+    }
+
+    static func clearPinyinTables(in database: SQLiteDatabase) throws {
+        if SQLiteSchemaManager.hasPinyinMetaTable(in: database) {
+            try database.execute("DELETE FROM clipboard_items_pinyin_meta")
+        }
+        if SQLiteSchemaManager.hasPinyinFTSTable(in: database) {
+            try database.execute("DELETE FROM clipboard_items_pinyin_fts")
+        }
     }
 
     static func markDirty(in database: SQLiteDatabase) throws {
@@ -93,15 +111,27 @@ enum SQLiteSearchIndexDAO {
     }
 
     static func ensureReady(in database: SQLiteDatabase) throws {
+        if !SQLiteSchemaManager.hasPinyinMetaTable(in: database)
+            || !SQLiteSchemaManager.hasPinyinFTSTable(in: database) {
+            try SQLiteSchemaManager.ensurePinyinSearchIndexTable(in: database)
+        }
+        let hasPinyinFTS = SQLiteSchemaManager.hasPinyinFTSTable(in: database)
         let initialLiveCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items WHERE is_deleted = 0")
         let initialFTSCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items_fts")
         let initialCJKFTSCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items_cjk_fts")
+        let initialPinyinMetaCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_meta")
+        let initialPinyinFTSCount = hasPinyinFTS
+            ? try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_fts")
+            : initialLiveCount
         let isDirty = isSearchIndexDirty(in: database)
 
         if isCJKIndexReady(in: database),
+           isPinyinIndexReady(in: database),
            !isDirty,
            initialLiveCount == initialFTSCount,
-           initialLiveCount == initialCJKFTSCount {
+           initialLiveCount == initialCJKFTSCount,
+           initialLiveCount == initialPinyinMetaCount,
+           initialLiveCount == initialPinyinFTSCount {
             let latestFTSRowIsLive: Bool
             if initialLiveCount == 0 {
                 latestFTSRowIsLive = true
@@ -123,42 +153,82 @@ enum SQLiteSearchIndexDAO {
             }
         }
 
-        try database.execute(
-            """
-            DELETE FROM clipboard_items_fts
-            WHERE item_id NOT IN (
-                SELECT id FROM clipboard_items WHERE is_deleted = 0
+        try database.execute("BEGIN IMMEDIATE TRANSACTION")
+        do {
+            try database.execute(
+                """
+                DELETE FROM clipboard_items_fts
+                WHERE item_id NOT IN (
+                    SELECT id FROM clipboard_items WHERE is_deleted = 0
+                )
+                """
             )
-            """
-        )
-        try database.execute(
-            """
-            DELETE FROM clipboard_items_cjk_fts
-            WHERE rowid NOT IN (SELECT rowid FROM clipboard_items_fts)
-               OR item_id NOT IN (
-                SELECT id FROM clipboard_items WHERE is_deleted = 0
+            try database.execute(
+                """
+                DELETE FROM clipboard_items_cjk_fts
+                WHERE rowid NOT IN (SELECT rowid FROM clipboard_items_fts)
+                   OR item_id NOT IN (
+                    SELECT id FROM clipboard_items WHERE is_deleted = 0
+                )
+                """
             )
-            """
-        )
+            try database.execute(
+                """
+                DELETE FROM clipboard_items_pinyin_meta
+                WHERE item_id NOT IN (
+                    SELECT id FROM clipboard_items WHERE is_deleted = 0
+                )
+                """
+            )
+            if hasPinyinFTS {
+                try database.execute(
+                    """
+                    DELETE FROM clipboard_items_pinyin_fts
+                    WHERE item_id NOT IN (
+                        SELECT id FROM clipboard_items WHERE is_deleted = 0
+                    )
+                    """
+                )
+            }
+            try database.execute("COMMIT")
+        } catch {
+            try? database.execute("ROLLBACK")
+            throw error
+        }
 
         let itemCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items WHERE is_deleted = 0")
         let indexedCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items_fts")
         let batchLimit = 500
 
         if indexedCount < itemCount {
+            var lastRowID = 0
             while true {
                 let rows = try database.query(
                     """
                     SELECT
-                        id, type, plain_text, url, link_title, link_subtitle,
-                        source_app_name, created_at
-                    FROM clipboard_items
-                    WHERE is_deleted = 0
-                      AND id NOT IN (SELECT item_id FROM clipboard_items_fts)
-                    ORDER BY created_at DESC
+                        ci.rowid AS item_rowid,
+                        ci.id, ci.type, ci.plain_text, ci.url, ci.link_title, ci.link_subtitle,
+                        ci.source_app_name, ci.created_at,
+                        ocr.recognized_text AS ocr_recognized_text,
+                        ocr.emails AS ocr_emails,
+                        ocr.phone_numbers AS ocr_phone_numbers,
+                        ocr.urls AS ocr_urls,
+                        (
+                            SELECT group_concat(f.file_name || ' ' || f.file_path, ' ')
+                            FROM clipboard_item_files f
+                            WHERE f.item_id = ci.id
+                        ) AS file_search_text
+                    FROM clipboard_items ci
+                    LEFT JOIN item_ocr_results ocr ON ocr.item_id = ci.id
+                    WHERE ci.is_deleted = 0
+                      AND ci.rowid > ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM clipboard_items_fts fts WHERE fts.item_id = ci.id
+                      )
+                    ORDER BY ci.rowid ASC
                     LIMIT ?
                     """,
-                    values: [.int(batchLimit)]
+                    values: [.int(lastRowID), .int(batchLimit)]
                 )
                 guard !rows.isEmpty else {
                     break
@@ -167,11 +237,12 @@ enum SQLiteSearchIndexDAO {
                 try database.execute("BEGIN IMMEDIATE TRANSACTION")
                 do {
                     for row in rows {
+                        lastRowID = row.requiredInt("item_rowid")
                         guard let id = UUID(uuidString: row.requiredText("id")) else {
                             continue
                         }
 
-                        try insertText(SQLiteRowMapper.searchText(from: row), for: id, in: database)
+                        try insertText(rebuiltSearchText(from: row), for: id, in: database)
                     }
                     try database.execute("COMMIT")
                 } catch {
@@ -191,6 +262,7 @@ enum SQLiteSearchIndexDAO {
 
         let cjkIndexedCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items_cjk_fts")
         if cjkIndexedCount < itemCount {
+            var lastCJKRowID = 0
             while true {
                 let rows = try database.query(
                     """
@@ -199,10 +271,12 @@ enum SQLiteSearchIndexDAO {
                         item_id,
                         search_text
                     FROM clipboard_items_fts
-                    WHERE rowid NOT IN (SELECT rowid FROM clipboard_items_cjk_fts)
+                    WHERE rowid > ?
+                      AND rowid NOT IN (SELECT rowid FROM clipboard_items_cjk_fts)
+                    ORDER BY rowid ASC
                     LIMIT ?
                     """,
-                    values: [.int(batchLimit)]
+                    values: [.int(lastCJKRowID), .int(batchLimit)]
                 )
                 guard !rows.isEmpty else {
                     break
@@ -212,6 +286,7 @@ enum SQLiteSearchIndexDAO {
                 do {
                     for row in rows {
                         let ftsRowID = row.requiredInt("fts_rowid")
+                        lastCJKRowID = ftsRowID
                         let itemID = row.requiredText("item_id")
                         let searchText = row.requiredText("search_text")
                         try database.execute(
@@ -231,6 +306,136 @@ enum SQLiteSearchIndexDAO {
             }
         }
 
+        let pinyinMetaCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_meta")
+        if pinyinMetaCount < itemCount {
+            var lastPinyinRowID = 0
+            while true {
+                let rows = try database.query(
+                    """
+                    SELECT
+                        rowid AS fts_rowid,
+                        item_id,
+                        search_text
+                    FROM clipboard_items_fts
+                    WHERE rowid > ?
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM clipboard_items_pinyin_meta pm
+                          WHERE pm.item_id = clipboard_items_fts.item_id
+                      )
+                    ORDER BY rowid ASC
+                    LIMIT ?
+                    """,
+                    values: [.int(lastPinyinRowID), .int(batchLimit)]
+                )
+                guard !rows.isEmpty else {
+                    break
+                }
+
+                try database.execute("BEGIN IMMEDIATE TRANSACTION")
+                do {
+                    for row in rows {
+                        lastPinyinRowID = row.requiredInt("fts_rowid")
+                        let itemID = row.requiredText("item_id")
+                        let searchText = row.requiredText("search_text")
+                        let payload = PinyinNormalizer.payload(for: searchText)
+                        try database.execute(
+                            """
+                            INSERT OR REPLACE INTO clipboard_items_pinyin_meta (
+                                item_id, pinyin_initials, pinyin_full
+                            ) VALUES (?, ?, ?)
+                            """,
+                            values: [
+                                .text(itemID),
+                                .text(payload.initials),
+                                .text(payload.fullPinyin)
+                            ]
+                        )
+                        if hasPinyinFTS {
+                            try database.execute(
+                                "DELETE FROM clipboard_items_pinyin_fts WHERE item_id = ?",
+                                values: [.text(itemID)]
+                            )
+                            try database.execute(
+                                """
+                                INSERT INTO clipboard_items_pinyin_fts (
+                                    item_id, pinyin_full, pinyin_initials
+                                ) VALUES (?, ?, ?)
+                                """,
+                                values: [
+                                    .text(itemID),
+                                    .text(payload.fullPinyin),
+                                    .text(payload.initials)
+                                ]
+                            )
+                        }
+                    }
+                    try database.execute("COMMIT")
+                } catch {
+                    try? database.execute("ROLLBACK")
+                    throw error
+                }
+            }
+        }
+
+        if hasPinyinFTS {
+            let pinyinFTSCount = try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_fts")
+            if pinyinFTSCount != itemCount {
+                // 若存在重复行或仅缺失 trigram 虚表（如老库恢复），直接基于 pinyin_meta 重建避免重复转写拼音。
+                if pinyinFTSCount > itemCount {
+                    try database.execute("DELETE FROM clipboard_items_pinyin_fts")
+                }
+                var lastMetaRowID = 0
+                while true {
+                    let rows = try database.query(
+                        """
+                        SELECT
+                            rowid AS meta_rowid,
+                            item_id,
+                            pinyin_full,
+                            pinyin_initials
+                        FROM clipboard_items_pinyin_meta
+                        WHERE rowid > ?
+                        ORDER BY rowid ASC
+                        LIMIT ?
+                        """,
+                        values: [.int(lastMetaRowID), .int(batchLimit)]
+                    )
+                    guard !rows.isEmpty else {
+                        break
+                    }
+
+                    try database.execute("BEGIN IMMEDIATE TRANSACTION")
+                    do {
+                        for row in rows {
+                            lastMetaRowID = row.requiredInt("meta_rowid")
+                            let itemID = row.requiredText("item_id")
+                            try database.execute(
+                                "DELETE FROM clipboard_items_pinyin_fts WHERE item_id = ?",
+                                values: [.text(itemID)]
+                            )
+                            try database.execute(
+                                """
+                                INSERT INTO clipboard_items_pinyin_fts (
+                                    item_id, pinyin_full, pinyin_initials
+                                ) VALUES (?, ?, ?)
+                                """,
+                                values: [
+                                    .text(itemID),
+                                    .text(row.requiredText("pinyin_full")),
+                                    .text(row.requiredText("pinyin_initials"))
+                                ]
+                            )
+                        }
+                        try database.execute("COMMIT")
+                    } catch {
+                        try? database.execute("ROLLBACK")
+                        throw error
+                    }
+                }
+            }
+        }
+
         let now = Date().timeIntervalSince1970
         if !isCJKIndexReady(in: database) {
             try database.execute(
@@ -239,6 +444,15 @@ enum SQLiteSearchIndexDAO {
                 VALUES (?, '1', ?)
                 """,
                 values: [.text(cjkIndexReadyStateKey), .double(now)]
+            )
+        }
+        if !isPinyinIndexReady(in: database) {
+            try database.execute(
+                """
+                INSERT OR REPLACE INTO clipboard_search_index_state (key, value, updated_at)
+                VALUES (?, '1', ?)
+                """,
+                values: [.text(pinyinIndexReadyStateKey), .double(now)]
             )
         }
         if isDirty {
@@ -252,26 +466,77 @@ enum SQLiteSearchIndexDAO {
         }
     }
 
+    private static func rebuiltSearchText(from row: SQLiteRow) -> String {
+        let ocrEmails = row.optionalText("ocr_emails").map { SQLiteRowMapper.decodeList($0).joined(separator: " ") }
+        let ocrPhoneNumbers = row.optionalText("ocr_phone_numbers").map { SQLiteRowMapper.decodeList($0).joined(separator: " ") }
+        let ocrURLs = row.optionalText("ocr_urls").map { SQLiteRowMapper.decodeList($0).joined(separator: " ") }
+        return [
+            row.requiredText("plain_text"),
+            row.optionalText("url"),
+            row.optionalText("link_title"),
+            row.optionalText("link_subtitle"),
+            row.optionalText("file_search_text"),
+            row.optionalText("ocr_recognized_text"),
+            ocrEmails,
+            ocrPhoneNumbers,
+            ocrURLs
+        ]
+        .compactMap { $0 }
+        .filter { !$0.isEmpty }
+        .joined(separator: " ")
+        .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    }
+
     static func insert(_ item: ClipboardItem, in database: SQLiteDatabase) throws {
         try insertText(SQLiteRowMapper.searchText(for: item), for: item.id, in: database)
     }
 
     static func insertText(_ text: String, for id: ClipboardItem.ID, in database: SQLiteDatabase) throws {
         try delete(with: [id], in: database)
+        let idText = id.uuidString
         try database.execute(
             "INSERT INTO clipboard_items_fts (item_id, search_text) VALUES (?, ?)",
             values: [
-                .text(id.uuidString),
+                .text(idText),
                 .text(text)
             ]
         )
         try database.execute(
             "INSERT INTO clipboard_items_cjk_fts (rowid, item_id, cjk_tokens) VALUES (last_insert_rowid(), ?, ?)",
             values: [
-                .text(id.uuidString),
+                .text(idText),
                 .text(SQLiteRowMapper.cjkSearchTokens(for: text))
             ]
         )
+        let pinyin = PinyinNormalizer.payload(for: text)
+        if SQLiteSchemaManager.hasPinyinMetaTable(in: database) {
+            try database.execute(
+                """
+                INSERT OR REPLACE INTO clipboard_items_pinyin_meta (
+                    item_id, pinyin_initials, pinyin_full
+                ) VALUES (?, ?, ?)
+                """,
+                values: [
+                    .text(idText),
+                    .text(pinyin.initials),
+                    .text(pinyin.fullPinyin)
+                ]
+            )
+        }
+        if SQLiteSchemaManager.hasPinyinFTSTable(in: database) {
+            try database.execute(
+                """
+                INSERT INTO clipboard_items_pinyin_fts (
+                    item_id, pinyin_full, pinyin_initials
+                ) VALUES (?, ?, ?)
+                """,
+                values: [
+                    .text(idText),
+                    .text(pinyin.fullPinyin),
+                    .text(pinyin.initials)
+                ]
+            )
+        }
     }
 
     static func delete(with ids: Set<ClipboardItem.ID>, in database: SQLiteDatabase) throws {
@@ -289,6 +554,18 @@ enum SQLiteSearchIndexDAO {
             "DELETE FROM clipboard_items_cjk_fts WHERE item_id IN (\(placeholders))",
             values: values
         )
+        if SQLiteSchemaManager.hasPinyinMetaTable(in: database) {
+            try database.execute(
+                "DELETE FROM clipboard_items_pinyin_meta WHERE item_id IN (\(placeholders))",
+                values: values
+            )
+        }
+        if SQLiteSchemaManager.hasPinyinFTSTable(in: database) {
+            try database.execute(
+                "DELETE FROM clipboard_items_pinyin_fts WHERE item_id IN (\(placeholders))",
+                values: values
+            )
+        }
     }
 
     private struct SearchStatement {
@@ -300,6 +577,249 @@ enum SQLiteSearchIndexDAO {
         let fromSQL: String
         let predicates: [String]
         let values: [SQLiteValue]
+    }
+
+    private enum SearchQueryToken: Sendable {
+        case ftsPrefix(String)
+        case cjkSubstring(String)
+        case pinyinLetters(raw: String, variants: [String])
+        case pinyinAlphaNumeric(raw: String, letterRuns: [String], digitRuns: [String])
+
+        var usesPinyin: Bool {
+            switch self {
+            case .pinyinLetters, .pinyinAlphaNumeric:
+                true
+            case .ftsPrefix, .cjkSubstring:
+                false
+            }
+        }
+    }
+
+    private static func classifyTokens(from rawQuery: String) -> [SearchQueryToken] {
+        rawQuery
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .map { rawToken in
+                if SQLiteRowMapper.requiresSubstringSearch(rawToken) {
+                    let folded = rawToken.folding(
+                        options: [.caseInsensitive, .diacriticInsensitive],
+                        locale: .current
+                    )
+                    return .cjkSubstring(folded)
+                }
+                let lowercased = rawToken.lowercased()
+                if PinyinNormalizer.isPureASCIILetters(lowercased) {
+                    if lowercased.count >= 2 {
+                        return .pinyinLetters(
+                            raw: rawToken,
+                            variants: PinyinNormalizer.queryVariants(for: lowercased)
+                        )
+                    }
+                    return .ftsPrefix(rawToken)
+                }
+                if let runs = PinyinNormalizer.splitAlphaNumericRuns(lowercased),
+                   !runs.digitRuns.isEmpty {
+                    let eligibleLetters = runs.letterRuns.filter { $0.count >= 2 }
+                    if !eligibleLetters.isEmpty {
+                        return .pinyinAlphaNumeric(
+                            raw: rawToken,
+                            letterRuns: eligibleLetters,
+                            digitRuns: runs.digitRuns
+                        )
+                    }
+                }
+                return .ftsPrefix(rawToken)
+            }
+    }
+
+    private static func escapedFTS5Term(_ term: String, prefix: Bool = false) -> String {
+        let escaped = term.replacingOccurrences(of: "\"", with: "\"\"")
+        return prefix ? "\"\(escaped)\"*" : "\"\(escaped)\""
+    }
+
+    private static func pinyinMatchPredicate(
+        forLetterRun token: String,
+        variants: [String],
+        hasPinyinFTS: Bool
+    ) -> (sql: String, values: [SQLiteValue]) {
+        if token.count >= 3, hasPinyinFTS {
+            let matchQuery = variants
+                .map { escapedFTS5Term($0) }
+                .joined(separator: " OR ")
+            return (
+                sql: """
+                    clipboard_items.id IN (
+                        SELECT item_id FROM clipboard_items_pinyin_fts
+                        WHERE clipboard_items_pinyin_fts MATCH ?
+                    )
+                    """,
+                values: [.text(matchQuery)]
+            )
+        }
+
+        let instrClauses = variants.map { _ in
+            "instr(pm.pinyin_initials, ?) > 0 OR instr(pm.pinyin_full, ?) > 0"
+        }
+        var values: [SQLiteValue] = []
+        values.reserveCapacity(variants.count * 2)
+        for variant in variants {
+            values.append(.text(variant))
+            values.append(.text(variant))
+        }
+        return (
+            sql: """
+                EXISTS (
+                    SELECT 1 FROM clipboard_items_pinyin_meta pm
+                    WHERE pm.item_id = clipboard_items.id
+                      AND (\(instrClauses.joined(separator: " OR ")))
+                )
+                """,
+            values: values
+        )
+    }
+
+    private static func pinyinMixedTextMatchClause(
+        tokens: [SearchQueryToken],
+        in database: SQLiteDatabase
+    ) -> TextMatchClause {
+        let hasPinyinFTS = SQLiteSchemaManager.hasPinyinFTSTable(in: database)
+        let cjkReady = isCJKIndexReady(in: database)
+        var predicates: [String] = []
+        var values: [SQLiteValue] = []
+
+        for token in tokens {
+            switch token {
+            case .ftsPrefix(let raw):
+                predicates.append(
+                    """
+                    clipboard_items.id IN (
+                        SELECT item_id FROM clipboard_items_fts
+                        WHERE clipboard_items_fts MATCH ?
+                    )
+                    """
+                )
+                values.append(.text(escapedFTS5Term(raw, prefix: true)))
+
+            case .cjkSubstring(let folded):
+                if cjkReady,
+                   let cjkQuery = SQLiteRowMapper.escapedCJKFTS5Query(for: [folded]) {
+                    predicates.append(
+                        """
+                        clipboard_items.id IN (
+                            SELECT clipboard_items_cjk_fts.item_id
+                            FROM clipboard_items_cjk_fts
+                            INNER JOIN clipboard_items_fts
+                                ON clipboard_items_fts.rowid = clipboard_items_cjk_fts.rowid
+                               AND clipboard_items_fts.item_id = clipboard_items_cjk_fts.item_id
+                            WHERE clipboard_items_cjk_fts MATCH ?
+                              AND instr(clipboard_items_fts.search_text, ?) > 0
+                        )
+                        """
+                    )
+                    values.append(.text(cjkQuery))
+                    values.append(.text(folded))
+                } else {
+                    predicates.append(
+                        """
+                        clipboard_items.id IN (
+                            SELECT item_id FROM clipboard_items_fts
+                            WHERE instr(clipboard_items_fts.search_text, ?) > 0
+                        )
+                        """
+                    )
+                    values.append(.text(folded))
+                }
+
+            case .pinyinLetters(let raw, let variants):
+                let pinyinPredicate = pinyinMatchPredicate(
+                    forLetterRun: variants.first ?? raw.lowercased(),
+                    variants: variants,
+                    hasPinyinFTS: hasPinyinFTS
+                )
+                predicates.append(
+                    """
+                    (
+                        clipboard_items.id IN (
+                            SELECT item_id FROM clipboard_items_fts
+                            WHERE clipboard_items_fts MATCH ?
+                        )
+                        OR \(pinyinPredicate.sql)
+                    )
+                    """
+                )
+                values.append(.text(escapedFTS5Term(raw, prefix: true)))
+                values.append(contentsOf: pinyinPredicate.values)
+
+            case .pinyinAlphaNumeric(let raw, let letterRuns, let digitRuns):
+                var splitPredicates: [String] = []
+                var splitValues: [SQLiteValue] = []
+                for letterRun in letterRuns {
+                    let variants = PinyinNormalizer.queryVariants(for: letterRun)
+                    let pinyinPredicate = pinyinMatchPredicate(
+                        forLetterRun: letterRun,
+                        variants: variants,
+                        hasPinyinFTS: hasPinyinFTS
+                    )
+                    splitPredicates.append(pinyinPredicate.sql)
+                    splitValues.append(contentsOf: pinyinPredicate.values)
+                }
+                for digitRun in digitRuns {
+                    splitPredicates.append(
+                        """
+                        clipboard_items.id IN (
+                            SELECT item_id FROM clipboard_items_fts
+                            WHERE instr(clipboard_items_fts.search_text, ?) > 0
+                        )
+                        """
+                    )
+                    splitValues.append(.text(digitRun))
+                }
+                predicates.append(
+                    """
+                    (
+                        clipboard_items.id IN (
+                            SELECT item_id FROM clipboard_items_fts
+                            WHERE clipboard_items_fts MATCH ?
+                        )
+                        OR (\(splitPredicates.joined(separator: " AND ")))
+                    )
+                    """
+                )
+                values.append(.text(escapedFTS5Term(raw, prefix: true)))
+                values.append(contentsOf: splitValues)
+            }
+        }
+
+        return TextMatchClause(
+            fromSQL: "clipboard_items",
+            predicates: predicates,
+            values: values
+        )
+    }
+
+    private static func textMatchClause(
+        rawQuery: String,
+        in database: SQLiteDatabase
+    ) -> TextMatchClause {
+        let tokens = classifyTokens(from: rawQuery)
+        if tokens.contains(where: \.usesPinyin),
+           isPinyinIndexReady(in: database),
+           SQLiteSchemaManager.hasPinyinMetaTable(in: database) {
+            return pinyinMixedTextMatchClause(tokens: tokens, in: database)
+        }
+
+        let substringTokens = SQLiteRowMapper.requiresSubstringSearch(rawQuery)
+            ? SQLiteRowMapper.substringSearchTokens(rawQuery)
+            : []
+        let usesSubstringSearch = !substringTokens.isEmpty
+        let usesFTS = !rawQuery.isEmpty && !usesSubstringSearch
+        return textMatchClause(
+            rawQuery: rawQuery,
+            substringTokens: substringTokens,
+            usesFTS: usesFTS,
+            usesSubstringSearch: usesSubstringSearch,
+            in: database
+        )
     }
 
     private static func textMatchClause(
@@ -374,23 +894,12 @@ enum SQLiteSearchIndexDAO {
         }
 
         let rawQuery = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let substringTokens = SQLiteRowMapper.requiresSubstringSearch(rawQuery)
-            ? SQLiteRowMapper.substringSearchTokens(rawQuery)
-            : []
-        let usesSubstringSearch = !substringTokens.isEmpty
-        let usesFTS = !rawQuery.isEmpty && !usesSubstringSearch
-        guard usesFTS || usesSubstringSearch || hasDatabaseFilters(query.filters) else {
+        guard !rawQuery.isEmpty || hasDatabaseFilters(query.filters) else {
             return nil
         }
 
         let filter = searchFilterSQL(for: query.filters)
-        let textMatch = textMatchClause(
-            rawQuery: rawQuery,
-            substringTokens: substringTokens,
-            usesFTS: usesFTS,
-            usesSubstringSearch: usesSubstringSearch,
-            in: database
-        )
+        let textMatch = textMatchClause(rawQuery: rawQuery, in: database)
         var predicates = ["clipboard_items.is_deleted = 0"]
         predicates.append(contentsOf: textMatch.predicates)
         predicates.append(contentsOf: filter.predicates)
@@ -429,23 +938,12 @@ enum SQLiteSearchIndexDAO {
         }
 
         let rawQuery = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let substringTokens = SQLiteRowMapper.requiresSubstringSearch(rawQuery)
-            ? SQLiteRowMapper.substringSearchTokens(rawQuery)
-            : []
-        let usesSubstringSearch = !substringTokens.isEmpty
-        let usesFTS = !rawQuery.isEmpty && !usesSubstringSearch
-        guard usesFTS || usesSubstringSearch || hasDatabaseFilters(query.filters) else {
+        guard !rawQuery.isEmpty || hasDatabaseFilters(query.filters) else {
             return nil
         }
 
         let filter = searchFilterSQL(for: query.filters)
-        let textMatch = textMatchClause(
-            rawQuery: rawQuery,
-            substringTokens: substringTokens,
-            usesFTS: usesFTS,
-            usesSubstringSearch: usesSubstringSearch,
-            in: database
-        )
+        let textMatch = textMatchClause(rawQuery: rawQuery, in: database)
         var basePredicates = ["clipboard_items.is_deleted = 0"]
         basePredicates.append(contentsOf: textMatch.predicates)
         basePredicates.append(contentsOf: filter.predicates)

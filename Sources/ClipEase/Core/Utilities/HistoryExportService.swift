@@ -83,21 +83,40 @@ enum HistoryExportService {
         includesAttachments: Bool
     ) throws {
         let fileManager = FileManager.default
-        if fileManager.fileExists(atPath: url.path) {
-            try fileManager.removeItem(at: url)
-        }
-
-        try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
-        try exportSQLiteBackup(items: items, groups: groups, to: url.appendingPathComponent(backupSQLiteFileName))
-
-        if includesAttachments {
-            try copyAttachments(
-                for: items,
-                fromImagesDirectory: try? ClipEaseStoragePaths.imagesDirectory(),
-                fromRichTextsDirectory: try? ClipEaseStoragePaths.richTextsDirectory(),
-                toImagesDirectory: url.appendingPathComponent(backupImagesDirectoryName, isDirectory: true),
-                toRichTextsDirectory: url.appendingPathComponent(backupRichTextsDirectoryName, isDirectory: true)
+        let parentDirectory = url.deletingLastPathComponent()
+        try fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
+        let temporaryURL = parentDirectory.appendingPathComponent(
+            ".\(url.lastPathComponent).tmp-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        do {
+            try fileManager.createDirectory(at: temporaryURL, withIntermediateDirectories: true)
+            try exportSQLiteBackup(
+                items: items,
+                groups: groups,
+                to: temporaryURL.appendingPathComponent(backupSQLiteFileName)
             )
+
+            if includesAttachments {
+                let imagesDirectory = try ClipEaseStoragePaths.imagesDirectory()
+                let richTextsDirectory = try ClipEaseStoragePaths.richTextsDirectory()
+                try copyAttachments(
+                    for: items,
+                    fromImagesDirectory: imagesDirectory,
+                    fromRichTextsDirectory: richTextsDirectory,
+                    toImagesDirectory: temporaryURL.appendingPathComponent(backupImagesDirectoryName, isDirectory: true),
+                    toRichTextsDirectory: temporaryURL.appendingPathComponent(backupRichTextsDirectoryName, isDirectory: true)
+                )
+            }
+
+            if fileManager.fileExists(atPath: url.path) {
+                _ = try fileManager.replaceItemAt(url, withItemAt: temporaryURL)
+            } else {
+                try fileManager.moveItem(at: temporaryURL, to: url)
+            }
+        } catch {
+            try? fileManager.removeItem(at: temporaryURL)
+            throw error
         }
     }
 
@@ -147,13 +166,29 @@ enum HistoryExportService {
         let snapshot = try store.loadSnapshot()
         let items = snapshot.items
         var missingAttachmentCount = 0
+        let stagingImagesDirectory = temporaryDirectory.appendingPathComponent("staging-\(backupImagesDirectoryName)", isDirectory: true)
+        let stagingRichTextsDirectory = temporaryDirectory.appendingPathComponent("staging-\(backupRichTextsDirectoryName)", isDirectory: true)
+        var stagedImageFileNames: [String] = []
+        var stagedRichTextFileNames: [String] = []
+
         let restoredItems = try items.compactMap { item throws -> ClipboardItem? in
-            try restoreBackupAttachments(
+            try stageBackupAttachments(
                 for: item,
                 backupURL: backupURL,
+                stagingImagesDirectory: stagingImagesDirectory,
+                stagingRichTextsDirectory: stagingRichTextsDirectory,
+                stagedImageFileNames: &stagedImageFileNames,
+                stagedRichTextFileNames: &stagedRichTextFileNames,
                 missingAttachmentCount: &missingAttachmentCount
             )
         }
+
+        try commitStagedAttachments(
+            stagedImageFileNames: stagedImageFileNames,
+            stagedRichTextFileNames: stagedRichTextFileNames,
+            stagingImagesDirectory: stagingImagesDirectory,
+            stagingRichTextsDirectory: stagingRichTextsDirectory
+        )
 
         return BackupImportResult(
             items: restoredItems,
@@ -199,30 +234,229 @@ enum HistoryExportService {
         }
     }
 
-    private static func restoreBackupAttachments(
+    private static func stageBackupAttachments(
         for item: ClipboardItem,
         backupURL: URL,
+        stagingImagesDirectory: URL,
+        stagingRichTextsDirectory: URL,
+        stagedImageFileNames: inout [String],
+        stagedRichTextFileNames: inout [String],
         missingAttachmentCount: inout Int
     ) throws -> ClipboardItem? {
         if let imageFileName = item.imageFileName {
-            guard try restoreBackupImageAttachment(
+            guard try stageBackupImageAttachment(
                 fileName: imageFileName,
                 backupURL: backupURL,
+                stagingImagesDirectory: stagingImagesDirectory,
                 missingAttachmentCount: &missingAttachmentCount
             ) else {
                 return nil
             }
+            stagedImageFileNames.append(imageFileName)
         }
 
+        var restoredItem = item
         if let richTextFileName = item.richTextFileName {
-            _ = try restoreBackupRichTextAttachment(
+            let restored = try stageBackupRichTextAttachment(
                 fileName: richTextFileName,
                 backupURL: backupURL,
+                stagingRichTextsDirectory: stagingRichTextsDirectory,
                 missingAttachmentCount: &missingAttachmentCount
             )
+            if restored {
+                stagedRichTextFileNames.append(richTextFileName)
+            } else {
+                restoredItem = item.updatingEditableContent(
+                    text: item.text,
+                    url: item.url,
+                    linkTitle: item.linkTitle,
+                    linkSubtitle: item.linkSubtitle,
+                    preserveLinkImage: true,
+                    richTextFileUpdate: .remove
+                )
+            }
         }
 
-        return item
+        return restoredItem
+    }
+
+    private static func stageBackupImageAttachment(
+        fileName: String,
+        backupURL: URL,
+        stagingImagesDirectory: URL,
+        missingAttachmentCount: inout Int
+    ) throws -> Bool {
+        let backupImagesDirectory = backupURL.appendingPathComponent(backupImagesDirectoryName, isDirectory: true)
+        guard try validateBackupAttachmentDirectory(backupImagesDirectory) else {
+            missingAttachmentCount += 1
+            return false
+        }
+
+        let backupImageURL = try backupAttachmentFileURL(fileName: fileName, in: backupImagesDirectory)
+        let stagedImageURL = try backupAttachmentFileURL(fileName: fileName, in: stagingImagesDirectory)
+        guard FileManager.default.fileExists(atPath: backupImageURL.path) else {
+            missingAttachmentCount += 1
+            return false
+        }
+
+        try stageAttachment(
+            from: backupImageURL,
+            sourceDirectoryURL: backupImagesDirectory,
+            to: stagedImageURL,
+            destinationDirectoryURL: stagingImagesDirectory,
+            fileName: fileName
+        )
+        return true
+    }
+
+    private static func stageBackupRichTextAttachment(
+        fileName: String,
+        backupURL: URL,
+        stagingRichTextsDirectory: URL,
+        missingAttachmentCount: inout Int
+    ) throws -> Bool {
+        let backupRichTextsDirectory = backupURL.appendingPathComponent(backupRichTextsDirectoryName, isDirectory: true)
+        guard try validateBackupAttachmentDirectory(backupRichTextsDirectory) else {
+            missingAttachmentCount += 1
+            return false
+        }
+
+        let backupRichTextURL = try backupAttachmentFileURL(fileName: fileName, in: backupRichTextsDirectory)
+        let stagedRichTextURL = try backupAttachmentFileURL(fileName: fileName, in: stagingRichTextsDirectory)
+        guard FileManager.default.fileExists(atPath: backupRichTextURL.path) else {
+            missingAttachmentCount += 1
+            return false
+        }
+
+        try stageAttachment(
+            from: backupRichTextURL,
+            sourceDirectoryURL: backupRichTextsDirectory,
+            to: stagedRichTextURL,
+            destinationDirectoryURL: stagingRichTextsDirectory,
+            fileName: fileName
+        )
+
+        let companionName = rawHTMLCompanionFileName(for: fileName)
+        let backupCompanionURL = try backupAttachmentFileURL(fileName: companionName, in: backupRichTextsDirectory)
+        if FileManager.default.fileExists(atPath: backupCompanionURL.path) {
+            let stagedCompanionURL = try backupAttachmentFileURL(fileName: companionName, in: stagingRichTextsDirectory)
+            try stageAttachment(
+                from: backupCompanionURL,
+                sourceDirectoryURL: backupRichTextsDirectory,
+                to: stagedCompanionURL,
+                destinationDirectoryURL: stagingRichTextsDirectory,
+                fileName: companionName
+            )
+        }
+        return true
+    }
+
+    private static func stageAttachment(
+        from sourceURL: URL,
+        sourceDirectoryURL: URL,
+        to destinationURL: URL,
+        destinationDirectoryURL: URL,
+        fileName: String
+    ) throws {
+        let fileManager = FileManager.default
+        try validateAttachmentURL(sourceURL, isInside: sourceDirectoryURL, fileName: fileName)
+        try validateAttachmentURL(destinationURL, isInside: destinationDirectoryURL, fileName: fileName)
+        try validateBackupAttachmentFileIsRegular(sourceURL, fileName: fileName)
+        try fileManager.createDirectory(at: destinationDirectoryURL, withIntermediateDirectories: true)
+        if !fileManager.fileExists(atPath: destinationURL.path) {
+            try fileManager.copyItem(at: sourceURL, to: destinationURL)
+        }
+    }
+
+    private static func commitStagedAttachments(
+        stagedImageFileNames: [String],
+        stagedRichTextFileNames: [String],
+        stagingImagesDirectory: URL,
+        stagingRichTextsDirectory: URL
+    ) throws {
+        let fileManager = FileManager.default
+        var createdURLs: [URL] = []
+        do {
+            if !stagedImageFileNames.isEmpty {
+                let liveImagesDirectory = try ClipEaseStoragePaths.imagesDirectory()
+                try fileManager.createDirectory(at: liveImagesDirectory, withIntermediateDirectories: true)
+                try validateLiveAttachmentDirectory(liveImagesDirectory)
+                for fileName in Set(stagedImageFileNames) {
+                    let sourceURL = try backupAttachmentFileURL(fileName: fileName, in: stagingImagesDirectory)
+                    let destinationURL = try backupAttachmentFileURL(fileName: fileName, in: liveImagesDirectory)
+                    if try copyIfMissing(
+                        from: sourceURL,
+                        sourceDirectoryURL: stagingImagesDirectory,
+                        to: destinationURL,
+                        destinationDirectoryURL: liveImagesDirectory,
+                        fileName: fileName
+                    ) {
+                        createdURLs.append(destinationURL)
+                    }
+                }
+            }
+
+            if !stagedRichTextFileNames.isEmpty {
+                let liveRichTextsDirectory = try ClipEaseStoragePaths.richTextsDirectory()
+                try fileManager.createDirectory(at: liveRichTextsDirectory, withIntermediateDirectories: true)
+                try validateLiveAttachmentDirectory(liveRichTextsDirectory)
+                for fileName in Set(stagedRichTextFileNames) {
+                    let sourceURL = try backupAttachmentFileURL(fileName: fileName, in: stagingRichTextsDirectory)
+                    let destinationURL = try backupAttachmentFileURL(fileName: fileName, in: liveRichTextsDirectory)
+                    if try copyIfMissing(
+                        from: sourceURL,
+                        sourceDirectoryURL: stagingRichTextsDirectory,
+                        to: destinationURL,
+                        destinationDirectoryURL: liveRichTextsDirectory,
+                        fileName: fileName
+                    ) {
+                        createdURLs.append(destinationURL)
+                    }
+
+                    let companionName = rawHTMLCompanionFileName(for: fileName)
+                    let companionSourceURL = try backupAttachmentFileURL(fileName: companionName, in: stagingRichTextsDirectory)
+                    if fileManager.fileExists(atPath: companionSourceURL.path) {
+                        let companionDestinationURL = try backupAttachmentFileURL(fileName: companionName, in: liveRichTextsDirectory)
+                        if try copyIfMissing(
+                            from: companionSourceURL,
+                            sourceDirectoryURL: stagingRichTextsDirectory,
+                            to: companionDestinationURL,
+                            destinationDirectoryURL: liveRichTextsDirectory,
+                            fileName: companionName
+                        ) {
+                            createdURLs.append(companionDestinationURL)
+                        }
+                    }
+                }
+            }
+        } catch {
+            for createdURL in createdURLs {
+                try? fileManager.removeItem(at: createdURL)
+            }
+            throw error
+        }
+    }
+
+    private static func copyIfMissing(
+        from sourceURL: URL,
+        sourceDirectoryURL: URL,
+        to destinationURL: URL,
+        destinationDirectoryURL: URL,
+        fileName: String
+    ) throws -> Bool {
+        let fileManager = FileManager.default
+        try validateAttachmentURL(sourceURL, isInside: sourceDirectoryURL, fileName: fileName)
+        try validateAttachmentURL(destinationURL, isInside: destinationDirectoryURL, fileName: fileName)
+        try validateBackupAttachmentFileIsRegular(sourceURL, fileName: fileName)
+        if fileManager.fileExists(atPath: destinationURL.path) {
+            return false
+        }
+        try fileManager.copyItem(at: sourceURL, to: destinationURL)
+        return true
+    }
+
+    private static func rawHTMLCompanionFileName(for fileName: String) -> String {
+        ".\(fileName).raw.html"
     }
 
     fileprivate static func restoreBackupImageAttachment(
@@ -394,6 +628,13 @@ enum HistoryExportService {
                 }
 
                 try fileManager.copyItem(at: sourceURL, to: destinationURL)
+
+                let companionName = rawHTMLCompanionFileName(for: fileName)
+                let companionSourceURL = try ClipEaseStoragePaths.attachmentFileURL(fileName: companionName, in: fromRichTextsDirectory)
+                if fileManager.fileExists(atPath: companionSourceURL.path) {
+                    let companionDestinationURL = try ClipEaseStoragePaths.attachmentFileURL(fileName: companionName, in: toRichTextsDirectory)
+                    try fileManager.copyItem(at: companionSourceURL, to: companionDestinationURL)
+                }
             }
         }
     }

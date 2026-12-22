@@ -802,6 +802,9 @@ final class PerformanceDiagnosticsService: ObservableObject {
         }
 
         defer {
+            for index in 0..<Int(threadCount) {
+                mach_port_deallocate(mach_task_self_, threadList[index])
+            }
             let size = vm_size_t(Int(threadCount) * MemoryLayout<thread_t>.stride)
             vm_deallocate(mach_task_self_, vm_address_t(bitPattern: threadList), size)
         }
@@ -809,7 +812,9 @@ final class PerformanceDiagnosticsService: ObservableObject {
         var cpuPercent = 0.0
         for index in 0..<Int(threadCount) {
             var info = thread_basic_info()
-            var infoCount = mach_msg_type_number_t(THREAD_INFO_MAX)
+            var infoCount = mach_msg_type_number_t(
+                MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size
+            )
             let infoResult = withUnsafeMutablePointer(to: &info) { pointer in
                 pointer.withMemoryRebound(to: integer_t.self, capacity: Int(infoCount)) { reboundPointer in
                     thread_info(

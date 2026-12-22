@@ -8,6 +8,7 @@ final class PasteExecutor {
     private let permissionState: AccessibilityPermissionState
     private let soundPlayer: ClipEaseSoundPlayer
     private let clipboardWriterOverride: ClipboardWriteCoordinator?
+    private var pendingAutoPasteTask: Task<Void, Never>?
     var beforeAutoPaste: (() -> Void)?
 
     init(
@@ -199,13 +200,13 @@ final class PasteExecutor {
             soundPlayer.playCopyFeedback()
             return .copiedOnly
         }
+        guard makeCommandVEvents() != nil else {
+            soundPlayer.playCopyFeedback()
+            return .copiedOnly
+        }
 
         beforeAutoPaste?()
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            sendCommandV()
-            soundPlayer.playPasteFeedback()
-        }
+        scheduleAutoPaste()
         return .pasted
     }
 
@@ -224,33 +225,62 @@ final class PasteExecutor {
             soundPlayer.playCopyFeedback()
             return copiedFallbackText ? .copiedFallbackTextOnly : .copiedOnly
         }
+        guard makeCommandVEvents() != nil else {
+            soundPlayer.playCopyFeedback()
+            return copiedFallbackText ? .copiedFallbackTextOnly : .copiedOnly
+        }
 
         beforeAutoPaste?()
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            sendCommandV()
-            soundPlayer.playPasteFeedback()
-        }
+        scheduleAutoPaste()
         return copiedFallbackText ? .pastedFallbackText : .pasted
     }
 
-    private func sendCommandV() {
-        let source = CGEventSource(stateID: .hidSystemState)
-        let keyDown = CGEvent(
-            keyboardEventSource: source,
-            virtualKey: KeyCode.v,
-            keyDown: true
-        )
-        let keyUp = CGEvent(
-            keyboardEventSource: source,
-            virtualKey: KeyCode.v,
-            keyDown: false
-        )
+    private func scheduleAutoPaste() {
+        pendingAutoPasteTask?.cancel()
+        pendingAutoPasteTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 150_000_000)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else {
+                return
+            }
+            self.pendingAutoPasteTask = nil
+            if self.sendCommandV() {
+                self.soundPlayer.playPasteFeedback()
+            }
+        }
+    }
 
-        keyDown?.flags = .maskCommand
-        keyUp?.flags = .maskCommand
-        keyDown?.post(tap: .cghidEventTap)
-        keyUp?.post(tap: .cghidEventTap)
+    private func makeCommandVEvents() -> (keyDown: CGEvent, keyUp: CGEvent)? {
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let keyDown = CGEvent(
+                  keyboardEventSource: source,
+                  virtualKey: KeyCode.v,
+                  keyDown: true
+              ),
+              let keyUp = CGEvent(
+                  keyboardEventSource: source,
+                  virtualKey: KeyCode.v,
+                  keyDown: false
+              ) else {
+            return nil
+        }
+
+        keyDown.flags = .maskCommand
+        keyUp.flags = .maskCommand
+        return (keyDown, keyUp)
+    }
+
+    @discardableResult
+    private func sendCommandV() -> Bool {
+        guard let events = makeCommandVEvents() else {
+            return false
+        }
+        events.keyDown.post(tap: .cghidEventTap)
+        events.keyUp.post(tap: .cghidEventTap)
+        return true
     }
 }
 

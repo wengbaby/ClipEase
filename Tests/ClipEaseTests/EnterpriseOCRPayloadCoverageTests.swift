@@ -30,15 +30,50 @@ struct EnterpriseOCRPayloadCoverageTests {
                 == .skipped(.imageByteLimit)
         )
 
+        let blankData = try makeBlankOCRTestPNG(width: 120, height: 120)
         let blankURL = try writeFile(
-            pngData,
+            blankData,
             named: "blank.png",
             in: context.rootURL
         )
         #expect(
             await service.recognizeImageResult(at: blankURL)
-                == .failed(.recognitionFailed)
+                == .completed(
+                    ClipboardOCRMatch(
+                        text: "",
+                        emails: [],
+                        phoneNumbers: [],
+                        urls: [],
+                        textRegions: []
+                    )
+                )
         )
+    }
+
+    private func makeBlankOCRTestPNG(width: Int, height: Int) throws -> Data {
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            throw EnterpriseCoverageFixtureError.imageEncodingFailed
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+        NSColor.white.setFill()
+        NSRect(x: 0, y: 0, width: width, height: height).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        guard let data = bitmap.representation(using: .png, properties: [:]) else {
+            throw EnterpriseCoverageFixtureError.imageEncodingFailed
+        }
+        return data
     }
 
     @Test func ocrServiceRejectsUnavailableOversizedAndCancelledPDFs() async throws {
@@ -844,6 +879,161 @@ struct EnterpriseOCRPayloadCoverageTests {
         }
     }
 
+    @Test func ocrServiceExtractsNativePDFTextLayerDirectly() async throws {
+        let context = try PayloadImporterTestContext()
+        defer { context.cleanup() }
+        let service = ClipboardOCRService()
+        let pdfData = try makeNativeTextPDF(
+            text: "Hello native PDF contact@example.com https://example.org/docs。"
+        )
+        let pdfURL = try writeFile(
+            pdfData,
+            named: "native-text.pdf",
+            in: context.rootURL
+        )
+
+        let result = await service.recognizePDFResult(at: pdfURL)
+        guard case .completed(let match) = result else {
+            Issue.record("Expected native PDF text layer to complete, got \(result)")
+            return
+        }
+        #expect(match.text.contains("Hello native PDF"))
+        #expect(match.emails == ["contact@example.com"])
+        #expect(match.urls == ["https://example.org/docs"])
+    }
+
+    @Test func sqliteItemDAOInsertsOCRRowWhenOnlyEntitiesArePresent() throws {
+        let context = try PayloadImporterTestContext()
+        defer { context.cleanup() }
+        let databaseURL = context.rootURL.appendingPathComponent("ocr-entity-only.sqlite")
+        let store = SQLiteClipboardStore(databaseURL: databaseURL)
+        try store.initialize()
+        let database = try SQLiteDatabase(url: databaseURL)
+        defer { database.close() }
+
+        var item = ClipboardItem.image(
+            fileName: "entity-only.png",
+            width: 10,
+            height: 10,
+            hash: "entity-only-hash",
+            sourceApp: .clipease
+        )
+        item.ocrStatus = .none
+        item.ocrText = ""
+        item.ocrURLs = ["https://example.com"]
+        item.ocrUpdatedAt = Date(timeIntervalSince1970: 500)
+
+        try SQLiteItemDAO.insert(item, in: database)
+
+        let rowCount = try database.queryInt(
+            "SELECT COUNT(*) FROM item_ocr_results WHERE item_id = ?",
+            values: [.text(item.id.uuidString)]
+        )
+        #expect(rowCount == 1)
+    }
+
+    @Test func storeRetryOCRAndApplyResultPreserveOrderAndRecoverStuckBatch() async {
+        let suiteName = "OCRStoreRetryTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var newest = ClipboardItem.image(
+            fileName: "newest.png",
+            width: 10,
+            height: 10,
+            hash: "newest-hash",
+            sourceApp: .clipease
+        )
+        let baseDate = Date().addingTimeInterval(-3_600)
+        newest.createdAt = baseDate.addingTimeInterval(300)
+        newest.ocrStatus = .failed
+
+        var older = ClipboardItem.text("older", sourceApp: .clipease)
+        older.createdAt = baseDate.addingTimeInterval(100)
+
+        var stuckItems: [ClipboardItem] = [newest, older]
+        for idx in 0..<25 {
+            var item = ClipboardItem.image(
+                fileName: "stuck-\(idx).png",
+                width: 10,
+                height: 10,
+                hash: "stuck-\(idx)",
+                sourceApp: .clipease
+            )
+            item.createdAt = baseDate.addingTimeInterval(TimeInterval(200 - idx))
+            item.ocrStatus = idx.isMultiple(of: 2) ? .processing : .pending
+            stuckItems.append(item)
+        }
+
+        let initialIDOrder = stuckItems.map(\.id)
+        let repository = EnterpriseOCRStubRepository(
+            snapshot: ClipboardHistorySnapshot(items: stuckItems, groups: [])
+        )
+        let coordinator = HistoryOCRCoordinator(
+            limiter: ClipboardOCRConcurrencyLimiter(idleLimit: 2, interactiveLimit: 2),
+            imageRecognizer: { url in
+                Self.makeOCRMatch(text: "ok:\(url.lastPathComponent)")
+            }
+        )
+        let store = ClipboardHistoryStore(
+            persistence: ClipboardHistoryPersistence(repository: repository),
+            userDefaults: defaults,
+            ocrCoordinator: coordinator
+        )
+
+        store.retryOCR(for: newest.id)
+        await waitUntil {
+            store.item(with: newest.id)?.ocrStatus == .completed
+        }
+        #expect(store.item(with: newest.id)?.ocrText.hasPrefix("ok:") == true)
+        #expect(store.items.map(\.id) == initialIDOrder)
+
+        let recoveredCount = store.recoverStuckOCRItems(limit: 20)
+        #expect(recoveredCount == 20)
+        coordinator.cancelAllTasks()
+    }
+
+    @Test func previewChromeMetricsAndEffectiveOCRMatchIgnoreEmptyResults() {
+        var emptyCompleted = ClipboardItem.image(
+            fileName: "empty.png",
+            width: 100,
+            height: 100,
+            hash: "empty-ocr",
+            sourceApp: .clipease
+        )
+        emptyCompleted.ocrStatus = .completed
+        #expect(HistoryPreviewWindowController.effectiveOCRMatch(for: emptyCompleted) == nil)
+        #expect(
+            PreviewOCRChromeMetrics.ocrBarHeight(
+                item: emptyCompleted,
+                ocrResult: nil,
+                ocrStatus: .completed,
+                ocrOutcome: .completed
+            ) == 0
+        )
+
+        var entityOnly = emptyCompleted
+        entityOnly.ocrURLs = ["https://example.com"]
+        let match = HistoryPreviewWindowController.effectiveOCRMatch(for: entityOnly)
+        #expect(match != nil)
+        #expect(
+            PreviewOCRChromeMetrics.ocrBarHeight(
+                item: entityOnly,
+                ocrResult: match,
+                ocrStatus: .completed,
+                ocrOutcome: .completed
+            ) == PreviewOCRChromeMetrics.ocrBarSingleRowHeight
+        )
+        #expect(
+            PreviewOCRChromeMetrics.ocrBarHeight(
+                item: emptyCompleted,
+                ocrResult: nil,
+                ocrStatus: .pending,
+                ocrOutcome: nil
+            ) == PreviewOCRChromeMetrics.ocrBarStatusOnlyHeight
+        )
+    }
+
     nonisolated private static func makeOCRMatch(text: String) -> ClipboardOCRMatch {
         ClipboardOCRMatch(
             text: text,
@@ -998,6 +1188,30 @@ struct EnterpriseOCRPayloadCoverageTests {
         return url
     }
 
+    private func makeNativeTextPDF(text: String) throws -> Data {
+        let data = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            throw EnterpriseCoverageFixtureError.pdfEncodingFailed
+        }
+        context.beginPDFPage(nil)
+        let graphicsContext = NSGraphicsContext(cgContext: context, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphicsContext
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 16),
+            .foregroundColor: NSColor.black
+        ]
+        NSAttributedString(string: text, attributes: attributes).draw(
+            in: CGRect(x: 36, y: 680, width: 540, height: 80)
+        )
+        NSGraphicsContext.restoreGraphicsState()
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
+    }
+
     private func waitUntil(
         _ condition: @escaping @MainActor () -> Bool
     ) async {
@@ -1013,6 +1227,18 @@ struct EnterpriseOCRPayloadCoverageTests {
 private enum EnterpriseCoverageFixtureError: Error {
     case imageEncodingFailed
     case pdfEncodingFailed
+}
+
+private struct EnterpriseOCRStubRepository: ClipboardHistoryRepository {
+    let snapshot: ClipboardHistorySnapshot
+
+    func loadSnapshot() throws -> ClipboardHistorySnapshot {
+        snapshot
+    }
+
+    func saveSnapshot(_ snapshot: ClipboardHistorySnapshot) throws {
+        _ = snapshot
+    }
 }
 
 private final class EnterpriseOCRResolutionWinnerProbe: @unchecked Sendable {

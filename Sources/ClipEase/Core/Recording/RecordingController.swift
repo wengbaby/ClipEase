@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 enum RecordingPausePreset: String, CaseIterable, Equatable, Sendable {
@@ -45,9 +46,11 @@ final class RecordingController: ObservableObject {
     private static let isPausedKey = "recording.isPaused"
     private static let pauseEndsAtKey = "recording.pauseEndsAt"
     private static let activePausePresetKey = "recording.activePausePreset"
+    private static let maxSleepSeconds: TimeInterval = 365 * 24 * 60 * 60
     private let userDefaults: UserDefaults
     private var resumeTask: Task<Void, Never>?
     private var countdownTask: Task<Void, Never>?
+    private var wakeObserverToken: NotificationObserverToken?
 
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
@@ -55,6 +58,25 @@ final class RecordingController: ObservableObject {
         self.activePausePreset = userDefaults.string(forKey: Self.activePausePresetKey)
             .flatMap(RecordingPausePreset.init(rawValue:))
         self.isPaused = userDefaults.bool(forKey: Self.isPausedKey)
+        let center = NSWorkspace.shared.notificationCenter
+        let observer = center.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    return
+                }
+                if !self.resumeIfPauseExpired() {
+                    self.updateCountdown()
+                    if let pauseEndsAt = self.pauseEndsAt {
+                        self.scheduleResume(at: pauseEndsAt)
+                    }
+                }
+            }
+        }
+        self.wakeObserverToken = NotificationObserverToken(center: center, token: observer)
         restorePauseState()
     }
 
@@ -76,7 +98,8 @@ final class RecordingController: ObservableObject {
     }
 
     func pause(for interval: TimeInterval, preset: RecordingPausePreset? = nil) {
-        let endDate = Date().addingTimeInterval(max(0, interval))
+        let clampedInterval = min(max(0, interval.isFinite ? interval : 0), Self.maxSleepSeconds)
+        let endDate = Date().addingTimeInterval(clampedInterval)
         pause(until: endDate, preset: preset)
     }
 
@@ -138,14 +161,27 @@ final class RecordingController: ObservableObject {
         }
     }
 
+    @discardableResult
+    func resumeIfPauseExpired(now: Date = Date()) -> Bool {
+        guard isPaused, let pauseEndsAt, now >= pauseEndsAt else {
+            return false
+        }
+        setPaused(false)
+        return true
+    }
+
     private func scheduleResume(at endDate: Date) {
         resumeTask?.cancel()
-        let interval = max(0, endDate.timeIntervalSinceNow)
-        let nanoseconds = UInt64(interval * 1_000_000_000)
-        resumeTask = Task { @MainActor in
+        let rawInterval = endDate.timeIntervalSinceNow
+        let clampedInterval = min(max(0, rawInterval.isFinite ? rawInterval : 0), Self.maxSleepSeconds)
+        let nanoseconds = UInt64(clampedInterval * 1_000_000_000)
+        resumeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: nanoseconds)
-            if !Task.isCancelled {
-                self.setPaused(false)
+            guard let self, !Task.isCancelled else {
+                return
+            }
+            if !self.resumeIfPauseExpired(), let pauseEndsAt = self.pauseEndsAt {
+                self.scheduleResume(at: pauseEndsAt)
             }
         }
     }
@@ -154,7 +190,11 @@ final class RecordingController: ObservableObject {
         countdownTask?.cancel()
         countdownTask = Task { @MainActor [weak self] in
             while let self, self.isPaused, self.pauseEndsAt != nil, !Task.isCancelled {
-                self.updateCountdown()
+                let now = Date()
+                if self.resumeIfPauseExpired(now: now) {
+                    break
+                }
+                self.updateCountdown(now: now)
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
@@ -169,12 +209,28 @@ final class RecordingController: ObservableObject {
     }
 
     private func countdownText(until endDate: Date, now: Date) -> String {
-        let remainingSeconds = max(0, Int(ceil(endDate.timeIntervalSince(now))))
+        let rawSeconds = endDate.timeIntervalSince(now)
+        let clampedSeconds = min(max(0, rawSeconds.isFinite ? rawSeconds : 0), Self.maxSleepSeconds)
+        let remainingSeconds = Int(ceil(clampedSeconds))
         return String(
             format: "%02d:%02d:%02d",
             remainingSeconds / 3600,
             (remainingSeconds % 3600) / 60,
             remainingSeconds % 60
         )
+    }
+}
+
+private final class NotificationObserverToken: @unchecked Sendable {
+    private let center: NotificationCenter
+    private let token: NSObjectProtocol
+
+    init(center: NotificationCenter, token: NSObjectProtocol) {
+        self.center = center
+        self.token = token
+    }
+
+    deinit {
+        center.removeObserver(token)
     }
 }

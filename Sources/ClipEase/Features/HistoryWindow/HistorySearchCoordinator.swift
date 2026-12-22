@@ -201,7 +201,8 @@ final class HistorySearchCoordinator: ObservableObject {
             }
             mergedPreviewItems.append(contentsOf: mergedPage)
 
-            let itemsToFilter = (request.isSearchActive || !mergedPreviewItems.isEmpty)
+            let resultsCameFromRepository = request.isSearchActive || !mergedPreviewItems.isEmpty
+            let itemsToFilter = resultsCameFromRepository
                 ? mergedPreviewItems
                 : request.sourceItems
             filteredItems = try HistorySearchController.filterItems(
@@ -210,7 +211,8 @@ final class HistorySearchCoordinator: ObservableObject {
                 searchText: request.searchText,
                 criteria: request.criteria,
                 maxResultCount: request.maxResultCount,
-                now: Date()
+                now: Date(),
+                skipTextFilter: resultsCameFromRepository
             )
             canLoadMore = page.count == request.pageSize
         } while HistorySearchPaginationPolicy.shouldLoadMore(
@@ -287,7 +289,8 @@ final class HistorySearchCoordinator: ObservableObject {
                     searchText: searchText,
                     criteria: criteria,
                     maxResultCount: pageSize,
-                    now: Date()
+                    now: Date(),
+                    skipTextFilter: true
                 )
             } catch {
                 await MainActor.run {

@@ -124,6 +124,7 @@ struct SQLiteSchemaManager {
             """)
 
         try Self.ensureCJKSearchIndexTable(in: database)
+        try Self.ensurePinyinSearchIndexTable(in: database)
 
         try database.execute("""
             CREATE TABLE IF NOT EXISTS clipboard_search_index_state (
@@ -207,6 +208,55 @@ struct SQLiteSchemaManager {
                 tokenize='unicode61'
             )
             """)
+    }
+
+    static func hasPinyinFTSTable(in database: SQLiteDatabase) -> Bool {
+        ((try? database.queryInt(
+            """
+            SELECT COUNT(*)
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'clipboard_items_pinyin_fts'
+            """
+        )) ?? 0) == 1
+    }
+
+    static func hasPinyinMetaTable(in database: SQLiteDatabase) -> Bool {
+        ((try? database.queryInt(
+            """
+            SELECT COUNT(*)
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'clipboard_items_pinyin_meta'
+            """
+        )) ?? 0) == 1
+    }
+
+    static func ensurePinyinSearchIndexTable(in database: SQLiteDatabase) throws {
+        try database.execute("""
+            CREATE TABLE IF NOT EXISTS clipboard_items_pinyin_meta (
+                item_id TEXT PRIMARY KEY,
+                pinyin_initials TEXT NOT NULL,
+                pinyin_full TEXT NOT NULL
+            )
+            """)
+        guard !hasPinyinFTSTable(in: database) else {
+            return
+        }
+        do {
+            try database.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_items_pinyin_fts USING fts5(
+                    item_id UNINDEXED,
+                    pinyin_full,
+                    pinyin_initials,
+                    tokenize='trigram'
+                )
+                """)
+        } catch {
+            // 极端环境下若 SQLite 不支持 trigram 分词器，则安全降级由 clipboard_items_pinyin_meta 承担查询。
+            let message = error.localizedDescription.lowercased()
+            if !message.contains("trigram") && !message.contains("tokenizer") && !message.contains("fts5") {
+                throw error
+            }
+        }
     }
 
     func recordSchemaVersion(in database: SQLiteDatabase) throws {

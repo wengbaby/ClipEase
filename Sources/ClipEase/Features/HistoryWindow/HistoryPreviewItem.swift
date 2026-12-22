@@ -85,7 +85,11 @@ struct HistoryPreviewItem: Identifiable, Equatable, Sendable {
             preview: item.preview,
             linkTitle: item.linkTitle,
             linkSubtitle: item.linkSubtitle,
-            filePreviewReferences: self.filePreviewReferences
+            filePreviewReferences: self.filePreviewReferences,
+            ocrText: item.ocrText,
+            ocrEmails: item.ocrEmails,
+            ocrPhoneNumbers: item.ocrPhoneNumbers,
+            ocrURLs: item.ocrURLs
         )
         self.normalizedSearchText = normalizedSearchText
         self.searchFingerprint = Self.searchFingerprint(for: normalizedSearchText)
@@ -111,7 +115,11 @@ struct HistoryPreviewItem: Identifiable, Equatable, Sendable {
         filePreviewReferences: [HistoryFilePreviewReference] = [],
         isPinned: Bool = false,
         groupID: UUID? = nil,
-        groupedAt: Date? = nil
+        groupedAt: Date? = nil,
+        ocrText: String = "",
+        ocrEmails: [String] = [],
+        ocrPhoneNumbers: [String] = [],
+        ocrURLs: [String] = []
     ) {
         self.id = id
         self.type = type
@@ -136,7 +144,11 @@ struct HistoryPreviewItem: Identifiable, Equatable, Sendable {
             preview: preview,
             linkTitle: linkTitle,
             linkSubtitle: linkSubtitle,
-            filePreviewReferences: filePreviewReferences
+            filePreviewReferences: filePreviewReferences,
+            ocrText: ocrText,
+            ocrEmails: ocrEmails,
+            ocrPhoneNumbers: ocrPhoneNumbers,
+            ocrURLs: ocrURLs
         )
         self.normalizedSearchText = normalizedSearchText
         self.searchFingerprint = Self.searchFingerprint(for: normalizedSearchText)
@@ -147,16 +159,25 @@ struct HistoryPreviewItem: Identifiable, Equatable, Sendable {
         preview: String,
         linkTitle: String?,
         linkSubtitle: String?,
-        filePreviewReferences: [HistoryFilePreviewReference]
+        filePreviewReferences: [HistoryFilePreviewReference],
+        ocrText: String = "",
+        ocrEmails: [String] = [],
+        ocrPhoneNumbers: [String] = [],
+        ocrURLs: [String] = []
     ) -> String {
         [
             preview,
             linkTitle,
             linkSubtitle,
             filePreviewReferences.map(\.displayName).joined(separator: " "),
-            filePreviewReferences.map(\.path).joined(separator: " ")
+            filePreviewReferences.map(\.path).joined(separator: " "),
+            ocrText,
+            ocrEmails.joined(separator: " "),
+            ocrPhoneNumbers.joined(separator: " "),
+            ocrURLs.joined(separator: " ")
         ]
         .compactMap { $0 }
+        .filter { !$0.isEmpty }
         .joined(separator: " ")
         .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     }

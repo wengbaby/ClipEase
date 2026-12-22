@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import Testing
 @testable import ClipEase
 
@@ -107,6 +108,110 @@ import Testing
 
     #expect(didWrite)
     #expect(registeredPayload == .files([url]))
+}
+
+@Test func htmlPlainTextExtractorStripsScriptsTagsAndDecodesEntitiesWithoutWebKit() {
+    let html = Data(
+        """
+        <html>
+          <head><style>.hidden{display:none}</style></head>
+          <body>
+            <!-- secret comment -->
+            <script>alert('xss')</script>
+            <img src="http://127.0.0.1:9999/probe.png" alt="probe">
+            <p>Hello &amp; <b>world</b> &lt;1&gt;</p>
+            <div>Line&#39;s &quot;two&quot;&nbsp;&#x4E2D;&#25991;</div>
+          </body>
+        </html>
+        """.utf8
+    )
+
+    let extracted = ClipboardPayloadImporter.extractPlainText(fromHTMLData: html)
+    #expect(extracted == "Hello & world <1>\nLine's \"two\" 中文")
+}
+
+@MainActor
+@Test func clipboardMonitorPreservesPendingImageSelfWriteTokenDuringPollNow() async {
+    let store = ClipboardHistoryStore(
+        persistence: ClipboardHistoryPersistence(repository: EmptyClipboardHistoryRepository())
+    )
+    let changeCount = 202
+    let pngData = Data([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82
+    ])
+    store.registerPendingImageSelfWrite(
+        changeCount: changeCount,
+        payload: ClipboardEncodedImagePayload(
+            data: pngData,
+            declaredTypeIdentifier: "public.png"
+        )
+    )
+
+    let pngType = NSPasteboard.PasteboardType("public.png")
+    final class ChangeCountBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Int
+        init(_ value: Int) { self.value = value }
+        func get() -> Int { lock.withLock { value } }
+        func set(_ newValue: Int) { lock.withLock { value = newValue } }
+    }
+    let currentCount = ChangeCountBox(201)
+    let monitor = ClipboardMonitor(
+        store: store,
+        pasteboard: NSPasteboard(name: NSPasteboard.Name("ClipEaseTests-\(UUID().uuidString)")),
+        sourceAppProvider: {
+            SourceAppInfo(
+                name: "Test",
+                bundleID: "com.example.test",
+                iconName: "app",
+                iconFileName: nil,
+                headerColorHex: "#000000"
+            )
+        },
+        isPaused: { false },
+        isIgnored: { _ in false },
+        pasteboardChangeCountProvider: { currentCount.get() },
+        pasteboardSnapshotProvider: {
+            ClipboardMonitorPasteboardReadSnapshot(
+                changeCount: changeCount,
+                types: [pngType],
+                strings: [:],
+                data: [pngType: pngData],
+                fileURLs: []
+            )
+        },
+        payloadImporter: { _ in
+            .image(
+                ClipboardImportedImage(
+                    storedImage: StoredClipboardImage(
+                        fileName: "ignored.png",
+                        width: 1,
+                        height: 1,
+                        hash: "ignored"
+                    ),
+                    fingerprint: nil
+                )
+            )
+        },
+        observesSystemLifecycle: false
+    )
+    monitor.start()
+    defer { monitor.stop() }
+
+    currentCount.set(changeCount)
+    let task = monitor.pollNow()
+    await task?.value
+    await monitor.stopAndDrainPayloads()
+
+    #expect(store.items.isEmpty)
 }
 
 private struct EmptyClipboardHistoryRepository: ClipboardHistoryRepository {

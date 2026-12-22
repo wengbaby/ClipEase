@@ -677,6 +677,324 @@ import Testing
     #expect(store.hasLoadedAllPersistedItems)
 }
 
+@Test func sqliteSearchIndexDAOEnsureReadyIndexesOCRFilesAndSkipsInvalidUUIDWithoutLooping() throws {
+    let fixture = try SQLiteSearchIndexDAOFixture.make()
+    defer { fixture.remove() }
+
+    let database = try SQLiteDatabase(url: fixture.databaseURL)
+    defer { database.close() }
+    try fixture.store.initialize()
+
+    // 插入一条非法 UUID 行，确保 ensureReady 不会死循环
+    try database.execute(
+        """
+        INSERT INTO clipboard_items (
+            id, type, plain_text, source_app_name, source_icon_name, header_color,
+            created_at, updated_at, is_pinned, is_deleted
+        ) VALUES ('not-a-valid-uuid', 'text', 'dirty row', 'ClipEase', 'doc', '#000000', 100, 100, 0, 0)
+        """
+    )
+
+    let fileItemID = UUID()
+    let fileRef = ClipboardFileReference(
+        itemID: fileItemID,
+        orderIndex: 0,
+        path: "/tmp/QuarterlyReport.pdf",
+        displayName: "QuarterlyReport.pdf",
+        createdAt: Date(timeIntervalSince1970: 200)
+    )
+    let fileItem = ClipboardItem(
+        id: fileItemID,
+        type: .file,
+        text: "file item",
+        url: nil,
+        linkTitle: nil,
+        linkSubtitle: nil,
+        imageFileName: nil,
+        imageWidth: nil,
+        imageHeight: nil,
+        imageHash: nil,
+        richTextFileName: nil,
+        fileReferences: [fileRef],
+        createdAt: Date(timeIntervalSince1970: 200),
+        sourceAppName: "Finder",
+        sourceBundleID: "com.apple.finder",
+        iconName: "doc",
+        iconFileName: nil,
+        headerColorHex: "#0A84FF",
+        isPinned: false,
+        pinnedAt: nil,
+        groupID: nil,
+        groupedAt: nil,
+        ocrStatus: .completed,
+        ocrText: "ocrsecretphrase",
+        ocrEmails: ["qa@example.com"],
+        ocrPhoneNumbers: [],
+        ocrURLs: [],
+        ocrTextRegions: [],
+        ocrUpdatedAt: Date(timeIntervalSince1970: 200)
+    )
+    try SQLiteItemDAO.insert(fileItem, in: database)
+    try SQLiteSearchIndexDAO.markDirty(in: database)
+
+    try SQLiteSearchIndexDAO.ensureReady(in: database)
+
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "QuarterlyReport", limit: 10),
+        in: database
+    ) == [fileItem.id])
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "ocrsecretphrase", limit: 10),
+        in: database
+    ) == [fileItem.id])
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "qa@example.com", limit: 10),
+        in: database
+    ) == [fileItem.id])
+}
+
+@Test func sqliteClipboardStoreKeepsCJKIndexReadyAfterReplaceAndDeleteAll() throws {
+    let fixture = try SQLiteSearchIndexDAOFixture.make()
+    defer { fixture.remove() }
+
+    let store = fixture.store
+    try store.initialize()
+
+    let item = ClipboardItem.debugText(
+        "测试中文索引就绪状态",
+        createdAt: Date(timeIntervalSince1970: 100),
+        sourceApp: .clipease
+    )
+    try store.replaceAllItems(with: [item])
+
+    let database = try SQLiteDatabase(url: fixture.databaseURL)
+    defer { database.close() }
+    #expect(SQLiteSearchIndexDAO.isCJKIndexReady(in: database))
+
+    _ = try store.deleteAllItems(preserving: [])
+    #expect(SQLiteSearchIndexDAO.isCJKIndexReady(in: database))
+    #expect(SQLiteSearchIndexDAO.isPinyinIndexReady(in: database))
+}
+
+@Test func sqliteSearchIndexDAOPinyinSupportsFullInitialsMiddleMixedAndVVariants() throws {
+    let fixture = try SQLiteSearchIndexDAOFixture.make()
+    defer { fixture.remove() }
+
+    let database = try SQLiteDatabase(url: fixture.databaseURL)
+    defer { database.close() }
+    try fixture.store.initialize()
+
+    let alipayPassword = ClipboardItem.debugText(
+        "支付宝登录密码",
+        createdAt: Date(timeIntervalSince1970: 400),
+        sourceApp: .clipease
+    )
+    let alipayWithDigits = ClipboardItem.debugText(
+        "支付宝123收款码",
+        createdAt: Date(timeIntervalSince1970: 300),
+        sourceApp: .clipease
+    )
+    let travel = ClipboardItem.debugText(
+        "周末旅行清单",
+        createdAt: Date(timeIntervalSince1970: 200),
+        sourceApp: .clipease
+    )
+    let englishOnly = ClipboardItem.debugText(
+        "zoom meeting note",
+        createdAt: Date(timeIntervalSince1970: 100),
+        sourceApp: .clipease
+    )
+
+    for item in [alipayPassword, alipayWithDigits, travel, englishOnly] {
+        try SQLiteItemDAO.insert(item, in: database)
+        try SQLiteSearchIndexDAO.insert(item, in: database)
+    }
+    try SQLiteSearchIndexDAO.ensureReady(in: database)
+    #expect(SQLiteSearchIndexDAO.isPinyinIndexReady(in: database))
+
+    // 全拼 / 首字母 / 非前缀中间子串（>=3 走 trigram）
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "zhifubao", limit: 10),
+        in: database
+    ) == [alipayPassword.id, alipayWithDigits.id])
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "zfb", limit: 10),
+        in: database
+    ) == [alipayPassword.id, alipayWithDigits.id])
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "fubao", limit: 10),
+        in: database
+    ) == [alipayPassword.id, alipayWithDigits.id])
+
+    // 2 字符拼音子串（走 pinyin_meta instr）
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "zf", limit: 10),
+        in: database
+    ) == [alipayPassword.id, alipayWithDigits.id])
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "fb", limit: 10),
+        in: database
+    ) == [alipayPassword.id, alipayWithDigits.id])
+
+    // 拼音 + 中文混搜（AND 交集）
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "zfb 密码", limit: 10),
+        in: database
+    ) == [alipayPassword.id])
+
+    // 拼音 + 数字混写
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "zhifubao123", limit: 10),
+        in: database
+    ) == [alipayWithDigits.id])
+
+    // 单字符不触发拼音召回（只命中英文前缀）
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "z", limit: 10),
+        in: database
+    ) == [englishOnly.id])
+
+    // v 替代 ü 变体查询
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "lvxing", limit: 10),
+        in: database
+    ) == [travel.id])
+
+    // 游标分页保持统一时间顺序且无候选物化
+    let page1 = try SQLiteSearchIndexDAO.searchPage(
+        ClipboardSearchQuery(text: "zhifubao", limit: 1),
+        after: nil,
+        in: database
+    )
+    let page2 = try SQLiteSearchIndexDAO.searchPage(
+        ClipboardSearchQuery(text: "zhifubao", limit: 1),
+        after: page1.nextCursor,
+        in: database
+    )
+    #expect(page1.itemIDs == [alipayPassword.id])
+    #expect(page2.itemIDs == [alipayWithDigits.id])
+    #expect(page1.nextCursor?.rank == nil)
+
+    // 保持 clipboard_items_fts.search_text 原始语义不被污染
+    let rawSearchText = try database.query(
+        "SELECT search_text FROM clipboard_items_fts WHERE item_id = ?",
+        values: [.text(alipayPassword.id.uuidString)]
+    ).first?.requiredText("search_text")
+    #expect(rawSearchText == alipayPassword.cardSearchText)
+}
+
+@Test func sqliteClipboardStoreBackfillsPinyinTablesForLegacyV5Database() throws {
+    let fixture = try SQLiteSearchIndexDAOFixture.make()
+    defer { fixture.remove() }
+
+    let legacyItem = ClipboardItem.debugText(
+        "老版本支付宝记录",
+        createdAt: Date(timeIntervalSince1970: 100),
+        sourceApp: .clipease
+    )
+
+    // 构造缺少拼音表的 v5 老库
+    do {
+        let legacyDB = try SQLiteDatabase(url: fixture.databaseURL)
+        defer { legacyDB.close() }
+        let schemaManager = SQLiteSchemaManager(currentSchemaVersion: SQLiteClipboardStore.currentSchemaVersion)
+        try schemaManager.createSchema(in: legacyDB)
+        try schemaManager.recordSchemaVersion(in: legacyDB)
+        try legacyDB.execute("DROP TABLE IF EXISTS clipboard_items_pinyin_fts")
+        try legacyDB.execute("DROP TABLE IF EXISTS clipboard_items_pinyin_meta")
+        try legacyDB.execute(
+            "DELETE FROM clipboard_search_index_state WHERE key = ?",
+            values: [.text(SQLiteSearchIndexDAO.pinyinIndexReadyStateKey)]
+        )
+        try SQLiteItemDAO.insert(legacyItem, in: legacyDB)
+        try legacyDB.execute(
+            "INSERT INTO clipboard_items_fts (item_id, search_text) VALUES (?, ?)",
+            values: [.text(legacyItem.id.uuidString), .text(SQLiteRowMapper.searchText(for: legacyItem))]
+        )
+    }
+
+    let store = SQLiteClipboardStore(databaseURL: fixture.databaseURL)
+    try store.prepareSearchIndex()
+
+    #expect(try store.searchItems(ClipboardSearchQuery(text: "zfb", limit: 10)).map(\.id) == [legacyItem.id])
+    #expect(try store.searchItems(ClipboardSearchQuery(text: "fubao", limit: 10)).map(\.id) == [legacyItem.id])
+    #expect(try store.searchItems(ClipboardSearchQuery(text: "zf", limit: 10)).map(\.id) == [legacyItem.id])
+
+    let database = try SQLiteDatabase(url: fixture.databaseURL)
+    defer { database.close() }
+    #expect(SQLiteSearchIndexDAO.isPinyinIndexReady(in: database))
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_meta") == 1)
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_fts") == 1)
+}
+
+@Test func sqliteSearchIndexDAOPinyinBackfillsIn500RowBatchesAndFastPathsWhenReady() throws {
+    let fixture = try SQLiteSearchIndexDAOFixture.make()
+    defer { fixture.remove() }
+
+    let database = try SQLiteDatabase(url: fixture.databaseURL)
+    defer { database.close() }
+    try fixture.store.initialize()
+
+    let baseTimestamp = Date().timeIntervalSince1970
+    let seededItems = (0..<520).map { index in
+        ClipboardItem.debugText(
+            index == 519 ? "支付宝批量回填哨兵" : "批量条目 \(index)",
+            createdAt: Date(timeIntervalSince1970: baseTimestamp - Double(index)),
+            sourceApp: .clipease
+        )
+    }
+    try database.execute("BEGIN IMMEDIATE TRANSACTION")
+    for item in seededItems {
+        try SQLiteItemDAO.insert(item, in: database)
+        try SQLiteSearchIndexDAO.insert(item, in: database)
+    }
+    try database.execute("COMMIT")
+
+    // 清空拼音表和就绪标志以验证超过单批 500 条的游标回填
+    try SQLiteSearchIndexDAO.clearPinyinTables(in: database)
+    try database.execute(
+        "DELETE FROM clipboard_search_index_state WHERE key = ?",
+        values: [.text(SQLiteSearchIndexDAO.pinyinIndexReadyStateKey)]
+    )
+
+    try SQLiteSearchIndexDAO.ensureReady(in: database)
+    #expect(SQLiteSearchIndexDAO.isPinyinIndexReady(in: database))
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_meta") == 520)
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_fts") == 520)
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "zfb", limit: 10),
+        in: database
+    ) == [seededItems[519].id])
+
+    // 再次调用走 O(1) 快速路径
+    try SQLiteSearchIndexDAO.ensureReady(in: database)
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_meta") == 520)
+}
+
+@Test func sqliteSearchIndexDAODeleteRemovesPinyinRows() throws {
+    let fixture = try SQLiteSearchIndexDAOFixture.make()
+    defer { fixture.remove() }
+
+    let database = try SQLiteDatabase(url: fixture.databaseURL)
+    defer { database.close() }
+    try fixture.store.initialize()
+
+    let item = ClipboardItem.debugText(
+        "支付宝待删除条目",
+        createdAt: Date(timeIntervalSince1970: 100),
+        sourceApp: .clipease
+    )
+    try SQLiteItemDAO.insert(item, in: database)
+    try SQLiteSearchIndexDAO.insert(item, in: database)
+    try SQLiteSearchIndexDAO.ensureReady(in: database)
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(ClipboardSearchQuery(text: "zfb", limit: 10), in: database) == [item.id])
+
+    try SQLiteSearchIndexDAO.delete(with: [item.id], in: database)
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_meta") == 0)
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_fts") == 0)
+    #expect(try SQLiteSearchIndexDAO.searchItemIDs(ClipboardSearchQuery(text: "zfb", limit: 10), in: database).isEmpty)
+}
+
 private struct SQLiteSearchIndexDAOFixture {
     let directory: URL
     let databaseURL: URL

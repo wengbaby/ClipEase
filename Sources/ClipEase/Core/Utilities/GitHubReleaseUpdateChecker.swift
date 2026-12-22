@@ -59,17 +59,38 @@ struct GitHubReleaseUpdateChecker: AppUpdateChecking {
         }
     }
 
+    private static let allowedUpdateHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    ]
+
+    static func isAllowedUpdateURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        return allowedUpdateHosts.contains { allowedHost in
+            host == allowedHost || host.hasSuffix(".\(allowedHost)")
+        }
+    }
+
     static func result(from release: GitHubRelease, currentVersion: String) throws -> AppUpdateCheckResult {
         guard let latestVersion = release.version else {
             throw AppUpdateCheckError.missingReleaseVersion
         }
+        guard isAllowedUpdateURL(release.htmlURL) else {
+            throw AppUpdateCheckError.invalidResponse
+        }
 
         if compareVersion(latestVersion, to: currentVersion) == .orderedDescending {
+            let safeDownloadURL = release.dmgAssetURL.flatMap { isAllowedUpdateURL($0) ? $0 : nil }
             return .updateAvailable(
                 AppUpdateInfo(
                     version: latestVersion,
                     releaseURL: release.htmlURL,
-                    downloadURL: release.dmgAssetURL,
+                    downloadURL: safeDownloadURL,
                     publishedAt: release.publishedAt
                 )
             )
@@ -79,6 +100,9 @@ struct GitHubReleaseUpdateChecker: AppUpdateChecking {
     }
 
     static func result(fromLatestReleasePageURL releaseURL: URL, currentVersion: String) throws -> AppUpdateCheckResult {
+        guard isAllowedUpdateURL(releaseURL) else {
+            throw AppUpdateCheckError.invalidResponse
+        }
         guard let latestVersion = GitHubRelease.versionString(from: releaseURL.absoluteString) else {
             throw AppUpdateCheckError.missingReleaseVersion
         }

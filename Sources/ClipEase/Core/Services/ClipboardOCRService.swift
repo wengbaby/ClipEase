@@ -77,6 +77,92 @@ enum ClipboardOCRInputPolicy {
     }
 }
 
+enum PreviewOCREntity: Hashable, Sendable {
+    case email(String)
+    case phone(String)
+    case url(String)
+
+    var displayText: String {
+        switch self {
+        case .email(let value), .phone(let value), .url(let value):
+            return value
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .email:
+            return "envelope"
+        case .phone:
+            return "phone"
+        case .url:
+            return "link"
+        }
+    }
+}
+
+enum PreviewOCRActionURLBuilder {
+    static func safeURL(for entity: PreviewOCREntity) -> URL? {
+        switch entity {
+        case .url(let raw):
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.rangeOfCharacter(from: .controlCharacters) == nil,
+                  trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+                return nil
+            }
+            let candidate = trimmed.lowercased().hasPrefix("www.") ? "https://\(trimmed)" : trimmed
+            guard let url = URL(string: candidate),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = url.host,
+                  !host.isEmpty else {
+                return nil
+            }
+            return url
+        case .email(let raw):
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.rangeOfCharacter(from: .controlCharacters) == nil,
+                  trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+                  let atIndex = trimmed.firstIndex(of: "@"),
+                  atIndex != trimmed.startIndex,
+                  atIndex != trimmed.index(before: trimmed.endIndex),
+                  trimmed[trimmed.index(after: atIndex)...].contains(".") else {
+                return nil
+            }
+            var components = URLComponents()
+            components.scheme = "mailto"
+            components.path = trimmed
+            return components.url
+        case .phone(let raw):
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.rangeOfCharacter(from: .controlCharacters) == nil else {
+                return nil
+            }
+            var sanitized = ""
+            var digitCount = 0
+            for (index, scalar) in trimmed.unicodeScalars.enumerated() {
+                if scalar == "+", index == 0, sanitized.isEmpty {
+                    sanitized.append("+")
+                } else if scalar.value >= 0x30 && scalar.value <= 0x39 {
+                    sanitized.append(Character(scalar))
+                    digitCount += 1
+                } else if scalar == " " || scalar == "-" || scalar == "(" || scalar == ")" || scalar == "." {
+                    continue
+                } else {
+                    return nil
+                }
+            }
+            guard (7...15).contains(digitCount) else {
+                return nil
+            }
+            return URL(string: "tel:\(sanitized)")
+        }
+    }
+}
+
 struct ClipboardOCRTextRegion: Codable, Sendable, Equatable {
     let text: String
     let x: Double
@@ -149,9 +235,11 @@ actor ClipboardOCRService {
             return .failed(.sourceUnavailable)
         }
         var recognizedTexts: [String] = []
-        var emails: Set<String> = []
+        var emailOrder: [String] = []
+        var seenEmailsLowercased: Set<String> = []
         var phoneNumbers: Set<String> = []
         var urls: Set<String> = []
+        var didTimeoutWithPartialResult = false
 
         let pageCount = pdfDocument.pageCount
         guard pageCount > 0 else {
@@ -175,7 +263,11 @@ actor ClipboardOCRService {
                 continue
             }
 
-            if let pageImage = page.thumbnail(
+            let nativeText = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let pageMatch: ClipboardOCRMatch?
+            if !nativeText.isEmpty {
+                pageMatch = Self.extractMatches(from: nativeText)
+            } else if let pageImage = page.thumbnail(
                 of: NSSize(width: 2048, height: 2048),
                 for: .mediaBox
             ).cgImage(forProposedRect: nil, context: nil, hints: nil) {
@@ -186,37 +278,49 @@ actor ClipboardOCRService {
                     for: pageTask,
                     nanoseconds: ClipboardOCRInputPolicy.pageTimeoutNanoseconds
                 )
-                let pageMatch: ClipboardOCRMatch?
                 switch pageResult {
                 case .value(let match):
                     pageMatch = match
                 case .timedOut:
                     pageTask.cancel()
+                    pageMatch = nil
+                    let hasPartialResult = !recognizedTexts.isEmpty
+                        || !emailOrder.isEmpty
+                        || !phoneNumbers.isEmpty
+                        || !urls.isEmpty
+                    if hasPartialResult {
+                        didTimeoutWithPartialResult = true
+                        break
+                    }
                     return .failed(.pageTimedOut)
                 case .cancelled:
                     pageTask.cancel()
                     return .failed(.recognitionFailed)
                 }
-                if let pageMatch {
+            } else {
+                pageMatch = nil
+            }
+
+            if didTimeoutWithPartialResult {
+                break
+            }
+            if let pageMatch {
                 if !pageMatch.text.isEmpty {
                     recognizedTexts.append(pageMatch.text)
                 }
-                emails.formUnion(pageMatch.emails)
+                for email in pageMatch.emails where seenEmailsLowercased.insert(email.lowercased()).inserted {
+                    emailOrder.append(email)
+                }
                 phoneNumbers.formUnion(pageMatch.phoneNumbers)
                 urls.formUnion(pageMatch.urls)
-                }
             }
         }
 
         let text = recognizedTexts.joined(separator: "\n")
-        guard !text.isEmpty || !emails.isEmpty || !phoneNumbers.isEmpty || !urls.isEmpty else {
-            return .failed(.recognitionFailed)
-        }
-
         return .completed(
             ClipboardOCRMatch(
                 text: text,
-                emails: Array(emails).sorted(),
+                emails: emailOrder.sorted { $0.lowercased() < $1.lowercased() },
                 phoneNumbers: Array(phoneNumbers).sorted(),
                 urls: Array(urls).sorted(),
                 textRegions: []
@@ -248,28 +352,30 @@ actor ClipboardOCRService {
                     let matches = Self.extractMatches(
                         from: combinedText,
                         textRegions: recognized.map { text, box in
-                        ClipboardOCRTextRegion(
-                            text: text,
-                            x: box.minX,
-                            y: box.minY,
-                            width: box.width,
-                            height: box.height
-                        )
+                            ClipboardOCRTextRegion(
+                                text: text,
+                                x: box.minX,
+                                y: box.minY,
+                                width: box.width,
+                                height: box.height
+                            )
                         }
                     )
-                    resolution.resolve(
-                        matches.text.isEmpty
-                            && matches.emails.isEmpty
-                            && matches.phoneNumbers.isEmpty
-                            && matches.urls.isEmpty
-                            ? nil
-                            : matches
-                    )
+                    resolution.resolve(matches)
                 }
 
                 request.recognitionLevel = .accurate
                 request.usesLanguageCorrection = false
-                request.recognitionLanguages = ["zh-Hans", "en-US"]
+                let preferredLanguages = ["zh-Hans", "en-US"]
+                if let supported = try? request.supportedRecognitionLanguages() {
+                    let supportedSet = Set(supported)
+                    let filtered = preferredLanguages.filter { supportedSet.contains($0) }
+                    if !filtered.isEmpty {
+                        request.recognitionLanguages = filtered
+                    }
+                } else {
+                    request.recognitionLanguages = preferredLanguages
+                }
 
                 let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
                 do {
@@ -279,16 +385,6 @@ actor ClipboardOCRService {
                 }
             }
         }
-    }
-
-    nonisolated private static func imageOrientation(from source: CGImageSource) -> CGImagePropertyOrientation {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let rawValue = properties[kCGImagePropertyOrientation] as? UInt32,
-              let orientation = CGImagePropertyOrientation(rawValue: rawValue) else {
-            return .up
-        }
-
-        return orientation
     }
 
     nonisolated private static func fileByteCount(at url: URL) -> Int? {
@@ -303,17 +399,159 @@ actor ClipboardOCRService {
             .split(whereSeparator: \.isNewline)
             .map(String.init)
 
-        let emails = Set(matches(in: text, pattern: "[A-Z0-9a-z._%+-]+@[A-Z0-9a-z.-]+\\.[A-Za-z]{2,}"))
-        let urls = Set(matches(in: text, pattern: "https?://[^\\s]+"))
-        let phoneNumbers = Set(matches(in: text, types: [.phoneNumber]))
+        let rawEmails = matches(
+            in: text,
+            pattern: "(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}(?![A-Za-z0-9.-])"
+        )
+        var seenEmailsLowercased: Set<String> = []
+        var uniqueEmails: [String] = []
+        for email in rawEmails where seenEmailsLowercased.insert(email.lowercased()).inserted {
+            uniqueEmails.append(email)
+        }
+
+        let urlScanText = mergeWrappedURLLines(lines)
+        let rawURLs = matches(
+            in: urlScanText,
+            pattern: "(?<![A-Za-z0-9@.-])(?:https?://|www\\.)[^\\s\\p{Han}。，；：！？、（）【】「」『』《》“”‘’]+"
+        )
+        var uniqueURLs: Set<String> = []
+        for rawURL in rawURLs {
+            if let normalized = normalizeExtractedURL(rawURL) {
+                uniqueURLs.insert(normalized)
+            }
+        }
+
+        let phoneNumbers = Set(extractPhoneNumbers(in: text))
 
         return ClipboardOCRMatch(
             text: lines.joined(separator: "\n"),
-            emails: emails.sorted(),
+            emails: uniqueEmails.sorted { $0.lowercased() < $1.lowercased() },
             phoneNumbers: phoneNumbers.sorted(),
-            urls: urls.sorted(),
+            urls: uniqueURLs.sorted(),
             textRegions: textRegions
         )
+    }
+
+    nonisolated private static func mergeWrappedURLLines(_ lines: [String]) -> String {
+        guard lines.count > 1 else {
+            return lines.joined(separator: "\n")
+        }
+        var merged: [String] = []
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if var previous = merged.last,
+               shouldJoinWrappedURL(previous: previous, next: trimmed) {
+                previous.append(trimmed)
+                merged[merged.count - 1] = previous
+            } else {
+                merged.append(line)
+            }
+        }
+        return merged.joined(separator: "\n")
+    }
+
+    nonisolated private static func shouldJoinWrappedURL(previous: String, next: String) -> Bool {
+        guard !next.isEmpty,
+              let lastChar = previous.last,
+              "/?&=_-:%.".contains(lastChar),
+              !next.lowercased().hasPrefix("http://"),
+              !next.lowercased().hasPrefix("https://"),
+              !next.lowercased().hasPrefix("www.") else {
+            return false
+        }
+        let lowerPrevious = previous.lowercased()
+        guard let urlRange = lowerPrevious.range(of: "https://", options: .backwards)
+                ?? lowerPrevious.range(of: "http://", options: .backwards)
+                ?? lowerPrevious.range(of: "www.", options: .backwards) else {
+            return false
+        }
+        let tail = previous[urlRange.lowerBound...]
+        guard tail.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            return false
+        }
+        return next.unicodeScalars.allSatisfy { scalar in
+            scalar.isASCII && !CharacterSet.whitespacesAndNewlines.contains(scalar)
+        }
+    }
+
+    nonisolated private static func normalizeExtractedURL(_ raw: String) -> String? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trailingPunctuation = Set<Character>("。，；：！,.;:!?\"'`】」》>]")
+        while let last = cleaned.last {
+            if trailingPunctuation.contains(last) {
+                cleaned.removeLast()
+            } else if last == ")" || last == "）" {
+                let openChar: Character = (last == ")") ? "(" : "（"
+                let opens = cleaned.filter { $0 == openChar }.count
+                let closes = cleaned.filter { $0 == last }.count
+                if closes > opens {
+                    cleaned.removeLast()
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        guard !cleaned.isEmpty else {
+            return nil
+        }
+        let normalized = cleaned.lowercased().hasPrefix("www.") ? "https://\(cleaned)" : cleaned
+        guard let url = URL(string: normalized),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              host.contains(".") else {
+            return nil
+        }
+        return normalized
+    }
+
+    nonisolated private static func extractPhoneNumbers(in text: String) -> [String] {
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.phoneNumber.rawValue) else {
+            return []
+        }
+
+        let range = NSRange(text.startIndex..., in: text)
+        return detector.matches(in: text, options: [], range: range).compactMap { result in
+            guard let detected = result.phoneNumber?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !detected.isEmpty,
+                  let range = Range(result.range, in: text) else {
+                return nil
+            }
+            let matched = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isPlausiblePhoneNumber(matched, detected: detected) else {
+                return nil
+            }
+            return matched
+        }
+    }
+
+    nonisolated private static func isPlausiblePhoneNumber(_ matched: String, detected: String) -> Bool {
+        let candidate = matched.isEmpty ? detected : matched
+        guard !candidate.isEmpty,
+              !matchesFullPattern(candidate, pattern: "^\\d{4}[-/.年]\\d{1,2}[-/.月]\\d{1,2}日?$"),
+              !matchesFullPattern(candidate, pattern: "^\\d{1,2}:\\d{2}(?::\\d{2})?$"),
+              !matchesFullPattern(candidate, pattern: "^\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}[ T]\\d{1,2}:\\d{2}(?::\\d{2})?$") else {
+            return false
+        }
+        let digitCount = candidate.unicodeScalars.reduce(into: 0) { count, scalar in
+            if scalar.value >= 0x30 && scalar.value <= 0x39 {
+                count += 1
+            }
+        }
+        guard (7...15).contains(digitCount) else {
+            return false
+        }
+        return PreviewOCRActionURLBuilder.safeURL(for: .phone(candidate)) != nil
+    }
+
+    nonisolated private static func matchesFullPattern(_ text: String, pattern: String) -> Bool {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+            return false
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
     }
 
     nonisolated private static func matches(in text: String, pattern: String) -> [String] {
@@ -328,21 +566,6 @@ actor ClipboardOCRService {
             }
 
             return String(text[range])
-        }
-    }
-
-    nonisolated private static func matches(in text: String, types: NSTextCheckingResult.CheckingType) -> [String] {
-        guard let detector = try? NSDataDetector(types: types.rawValue) else {
-            return []
-        }
-
-        let range = NSRange(text.startIndex..., in: text)
-        return detector.matches(in: text, options: [], range: range).compactMap { result in
-            guard let range = Range(result.range, in: text) else {
-                return nil
-            }
-
-            return String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 }

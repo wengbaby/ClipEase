@@ -341,7 +341,8 @@ enum HistorySearchController {
         searchText: String,
         criteria: HistorySearchCriteria,
         maxResultCount: Int? = nil,
-        now: Date
+        now: Date,
+        skipTextFilter: Bool = false
     ) throws -> [HistoryPreviewItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedQuery = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
@@ -394,7 +395,7 @@ enum HistorySearchController {
                 continue
             }
 
-            guard !normalizedQuery.isEmpty else {
+            guard !skipTextFilter, !normalizedQuery.isEmpty else {
                 result.append(item)
                 if let maxResultCount, result.count >= maxResultCount {
                     break

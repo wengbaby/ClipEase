@@ -408,6 +408,87 @@ import Testing
     #expect(query.filters.groupCriteria.groupIDs.isEmpty)
 }
 
+@MainActor
+@Test func searchCoordinatorKeepsRepositoryPinyinAndOCRHitsWithoutTextRefiltering() async throws {
+    let coordinator = HistorySearchCoordinator()
+    let pinyinHit = ClipboardItem.debugText(
+        "支付宝登录密码",
+        createdAt: Date(timeIntervalSince1970: 200),
+        sourceApp: .clipease
+    )
+    let request = try #require(coordinator.prepareSearch(
+        sourceItems: [],
+        selectedGroup: .all,
+        isSearchVisible: true,
+        searchText: "zfb",
+        criteria: HistorySearchCriteria(),
+        trigger: "typing",
+        pageSize: 20,
+        targetResultCount: 20
+    ))
+
+    var appliedResult: HistorySearchFilterResult?
+    let searchTask = coordinator.startSearch(
+        request: request,
+        immediate: true,
+        debounceNanoseconds: 0,
+        repositorySearch: { _ in [pinyinHit] },
+        onResult: { result in appliedResult = result.filterResult }
+    )
+    await searchTask.value
+
+    #expect(appliedResult?.items.map(\.id) == [pinyinHit.id])
+}
+
+@Test func historyPreviewItemNormalizedSearchTextIncludesOCRFields() throws {
+    let ocrItem = ClipboardItem(
+        id: UUID(),
+        type: .image,
+        text: "",
+        url: nil,
+        linkTitle: nil,
+        linkSubtitle: nil,
+        imageFileName: "shot.png",
+        imageWidth: 100,
+        imageHeight: 100,
+        imageHash: "hash",
+        richTextFileName: nil,
+        fileReferences: [],
+        createdAt: Date(timeIntervalSince1970: 100),
+        sourceAppName: SourceAppInfo.clipease.name,
+        sourceBundleID: SourceAppInfo.clipease.bundleID,
+        iconName: SourceAppInfo.clipease.iconName,
+        iconFileName: nil,
+        headerColorHex: SourceAppInfo.clipease.headerColorHex,
+        isPinned: false,
+        pinnedAt: nil,
+        groupID: nil,
+        groupedAt: nil,
+        ocrStatus: .completed,
+        ocrText: "RecognizedInvoiceText",
+        ocrEmails: ["Billing@Example.com"],
+        ocrPhoneNumbers: ["+8613800138000"],
+        ocrURLs: ["https://pay.example.com/bill"],
+        ocrTextRegions: [],
+        ocrUpdatedAt: Date(timeIntervalSince1970: 100)
+    )
+    let preview = HistoryPreviewItem(item: ocrItem)
+
+    #expect(preview.normalizedSearchText.contains("recognizedinvoicetext"))
+    #expect(preview.normalizedSearchText.contains("billing@example.com"))
+    #expect(preview.normalizedSearchText.contains("+8613800138000"))
+    #expect(preview.normalizedSearchText.contains("https://pay.example.com/bill"))
+
+    let filtered = try HistorySearchController.filterItems(
+        [preview],
+        selectedGroup: .all,
+        searchText: "billing@example.com",
+        criteria: HistorySearchCriteria(),
+        now: Date()
+    )
+    #expect(filtered.map(\.id) == [ocrItem.id])
+}
+
 private final class SearchQueryRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var storedQueries: [ClipboardSearchQuery] = []

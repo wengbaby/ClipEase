@@ -5,6 +5,80 @@ import SwiftUI
 
 typealias PreviewHeaderDragCompletion = (_ initialMouseDownEvent: NSEvent, _ dragEvent: NSEvent) -> Void
 
+enum PreviewOCRChromeMetrics {
+    static let headerHeight: CGFloat = 41
+    static let footerHeight: CGFloat = 41
+    static let dividerHeight: CGFloat = 2
+    static let ocrBarSingleRowHeight: CGFloat = 48
+    static let ocrBarStatusOnlyHeight: CGFloat = 34
+
+    static func hasDisplayableContent(
+        item: ClipboardItem,
+        ocrResult: ClipboardOCRMatch?,
+        ocrStatus: ClipboardOCRStatus,
+        ocrOutcome: ClipboardOCRExecutionOutcome?
+    ) -> Bool {
+        guard item.type == .image || item.type == .file else {
+            return false
+        }
+        if let ocrResult,
+           !ocrResult.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !ocrResult.emails.isEmpty
+            || !ocrResult.phoneNumbers.isEmpty
+            || !ocrResult.urls.isEmpty {
+            return true
+        }
+        switch ocrStatus {
+        case .pending, .processing, .failed:
+            return true
+        case .none, .completed:
+            if case .skipped = ocrOutcome { return true }
+            if case .failed = ocrOutcome { return true }
+            return false
+        }
+    }
+
+    static func ocrBarHeight(
+        item: ClipboardItem,
+        ocrResult: ClipboardOCRMatch?,
+        ocrStatus: ClipboardOCRStatus,
+        ocrOutcome: ClipboardOCRExecutionOutcome?
+    ) -> CGFloat {
+        guard hasDisplayableContent(
+            item: item,
+            ocrResult: ocrResult,
+            ocrStatus: ocrStatus,
+            ocrOutcome: ocrOutcome
+        ) else {
+            return 0
+        }
+        let hasEntities = ocrResult.map {
+            !$0.emails.isEmpty || !$0.phoneNumbers.isEmpty || !$0.urls.isEmpty
+        } ?? false
+        let hasText = ocrResult.map {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } ?? false
+        if hasEntities || hasText {
+            return ocrBarSingleRowHeight
+        }
+        return ocrBarStatusOnlyHeight
+    }
+
+    static func totalChromeHeight(
+        item: ClipboardItem,
+        ocrResult: ClipboardOCRMatch?,
+        ocrStatus: ClipboardOCRStatus,
+        ocrOutcome: ClipboardOCRExecutionOutcome?
+    ) -> CGFloat {
+        headerHeight + footerHeight + dividerHeight + ocrBarHeight(
+            item: item,
+            ocrResult: ocrResult,
+            ocrStatus: ocrStatus,
+            ocrOutcome: ocrOutcome
+        )
+    }
+}
+
 struct HistoryPreviewPopoverView: View {
     @ObservedObject private var languageSettings = AppLanguageSettings.shared
     let item: ClipboardItem
@@ -23,12 +97,17 @@ struct HistoryPreviewPopoverView: View {
     let onCopyRGB: () -> Void
     let onDetachDrag: () -> PreviewHeaderDragCompletion?
     let clipboardWriter: ClipboardWriteCoordinator
+    var ocrStatus: ClipboardOCRStatus = .none
+    var ocrOutcome: ClipboardOCRExecutionOutcome? = nil
+    var onRetryOCR: (() -> Void)? = nil
     @ObservedObject private var appearanceSettings = AppearanceSettings.shared
     @Environment(\.displayScale) private var displayScale
     @State private var selectedFileReferenceID: ClipboardFileReference.ID?
     @State private var isOCRHighlightEnabled = false
     @State private var isLinkPreviewLoading = false
     @State private var linkPreviewError: String?
+    @State private var ocrFeedbackMessage: String?
+    @State private var ocrFeedbackTask: Task<Void, Never>?
 
     var body: some View {
         let _ = languageSettings.preference
@@ -67,9 +146,7 @@ struct HistoryPreviewPopoverView: View {
 
             Divider()
 
-            if item.type != .image {
-                ocrSection
-            }
+            ocrSection
             footer
         }
         .frame(width: size.width, height: size.height)
@@ -108,42 +185,299 @@ struct HistoryPreviewPopoverView: View {
         }
     }
 
+    private var ocrEntities: [PreviewOCREntity] {
+        guard let ocrResult else {
+            return []
+        }
+        var result: [PreviewOCREntity] = []
+        var seenEmails = Set<String>()
+        for email in ocrResult.emails {
+            let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenEmails.insert(trimmed.lowercased()).inserted else {
+                continue
+            }
+            result.append(.email(trimmed))
+        }
+        var seenPhones = Set<String>()
+        for phone in ocrResult.phoneNumbers {
+            let trimmed = phone.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenPhones.insert(trimmed).inserted else {
+                continue
+            }
+            result.append(.phone(trimmed))
+        }
+        var seenURLs = Set<String>()
+        for url in ocrResult.urls {
+            let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenURLs.insert(trimmed).inserted else {
+                continue
+            }
+            result.append(.url(trimmed))
+        }
+        return result
+    }
+
+    private var trimmedOCRText: String {
+        ocrResult?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var hasPDFReference: Bool {
+        item.fileReferences.contains(where: \.isOCRCandidate)
+    }
+
     private var ocrSection: some View {
-        let badges = (ocrResult?.emails ?? []) + (ocrResult?.phoneNumbers ?? []) + (ocrResult?.urls ?? [])
+        let shouldShow = PreviewOCRChromeMetrics.hasDisplayableContent(
+            item: item,
+            ocrResult: ocrResult,
+            ocrStatus: ocrStatus,
+            ocrOutcome: ocrOutcome
+        )
+        let entities = ocrEntities
+        let hasText = !trimmedOCRText.isEmpty
         return Group {
-            if !badges.isEmpty {
-                Divider()
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(badges, id: \.self) { badge in
-                            Button {
-                                Self.copyOCRBadge(badge, using: clipboardWriter)
-                                ClipEaseSoundPlayer.shared.playCopyFeedback()
-                            } label: {
-                                Text(badge)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Color.gray.opacity(0.18))
-                                    .clipShape(Capsule())
-                            }
-                            .buttonStyle(PreviewBadgeButtonStyle())
-                            .contextMenu {
-                                Button(L("复制")) {
-                                    Self.copyOCRBadge(badge, using: clipboardWriter)
-                                    ClipEaseSoundPlayer.shared.playCopyFeedback()
-                                }
-                                Button(L("分享")) {
-                                    Self.copyOCRBadge(badge, using: clipboardWriter)
-                                    ClipEaseSoundPlayer.shared.playCopyFeedback()
+            if shouldShow {
+                HStack(spacing: 8) {
+                    if !entities.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(entities, id: \.self) { entity in
+                                    ocrEntityChip(entity)
                                 }
                             }
+                            .padding(.vertical, 1)
                         }
+                    } else if let statusView = ocrStatusSummaryText {
+                        statusView
+                        Spacer(minLength: 0)
+                    } else if let feedback = ocrFeedbackMessage {
+                        Text(feedback)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    } else {
+                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+
+                    if !entities.isEmpty, let statusView = ocrStatusSummaryText {
+                        statusView
+                    } else if !entities.isEmpty, let feedback = ocrFeedbackMessage {
+                        Text(feedback)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if hasRetryableOCRFailure, let onRetryOCR {
+                        Button(L("重试")) {
+                            onRetryOCR()
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .buttonStyle(PreviewBadgeButtonStyle())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(Color.primary.opacity(0.08))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                        )
+                        .foregroundStyle(.primary)
+                    }
+
+                    if hasText {
+                        Button {
+                            Self.copyOCRBadge(trimmedOCRText, using: clipboardWriter)
+                            ClipEaseSoundPlayer.shared.playCopyFeedback()
+                            showOCRFeedback(L("已复制识别文字"))
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(L("复制识别文字"))
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.08))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                            )
+                            .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(PreviewBadgeButtonStyle())
+                        .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(
+                    height: PreviewOCRChromeMetrics.ocrBarHeight(
+                        item: item,
+                        ocrResult: ocrResult,
+                        ocrStatus: ocrStatus,
+                        ocrOutcome: ocrOutcome
+                    )
+                )
+            }
+        }
+    }
+
+    private func ocrEntityChip(_ entity: PreviewOCREntity) -> some View {
+        let safeURL = PreviewOCRActionURLBuilder.safeURL(for: entity)
+        return Button {
+            openOrCopyEntity(entity, safeURL: safeURL)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: entity.symbolName)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(entity.displayText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                Capsule()
+                    .fill(Color.primary.opacity(0.08))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+            )
+        }
+        .buttonStyle(PreviewBadgeButtonStyle())
+        .help(safeURL != nil ? L("点击打开，右键复制或分享") : L("点击复制"))
+        .contextMenu {
+            if let safeURL {
+                Button(L("打开")) {
+                    if !NSWorkspace.shared.open(safeURL) {
+                        Self.copyOCRBadge(entity.displayText, using: clipboardWriter)
+                        ClipEaseSoundPlayer.shared.playCopyFeedback()
+                        showOCRFeedback(L("已复制（无法直接打开）"))
+                    }
                 }
             }
+            Button(L("复制")) {
+                Self.copyOCRBadge(entity.displayText, using: clipboardWriter)
+                ClipEaseSoundPlayer.shared.playCopyFeedback()
+                showOCRFeedback(L("已复制"))
+            }
+            Button(L("分享")) {
+                let shareItem: Any = safeURL ?? entity.displayText
+                PreviewSharingPickerPresenter.present(item: shareItem)
+            }
+        }
+    }
+
+    private var ocrStatusSummaryText: AnyView? {
+        if case .skipped(let reason) = ocrOutcome {
+            return AnyView(
+                Text(Self.skipReasonMessage(reason))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            )
+        }
+        switch ocrStatus {
+        case .pending, .processing:
+            return AnyView(
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(L("正在识别文字…"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            )
+        case .failed:
+            return AnyView(
+                Text(Self.failureReasonMessage(for: ocrOutcome))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            )
+        case .none, .completed:
+            if case .failed = ocrOutcome {
+                return AnyView(
+                    Text(Self.failureReasonMessage(for: ocrOutcome))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                )
+            }
+            return nil
+        }
+    }
+
+    private var hasRetryableOCRFailure: Bool {
+        if case .skipped = ocrOutcome {
+            return false
+        }
+        if ocrStatus == .failed {
+            return true
+        }
+        if case .failed = ocrOutcome {
+            return true
+        }
+        return false
+    }
+
+    private func openOrCopyEntity(_ entity: PreviewOCREntity, safeURL: URL?) {
+        if let safeURL, NSWorkspace.shared.open(safeURL) {
+            return
+        }
+        Self.copyOCRBadge(entity.displayText, using: clipboardWriter)
+        ClipEaseSoundPlayer.shared.playCopyFeedback()
+        showOCRFeedback(L("已复制（无法直接打开）"))
+    }
+
+    private func showOCRFeedback(_ message: String) {
+        ocrFeedbackTask?.cancel()
+        ocrFeedbackMessage = message
+        ocrFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else {
+                return
+            }
+            ocrFeedbackMessage = nil
+        }
+    }
+
+    private static func skipReasonMessage(_ reason: ClipboardOCRSkipReason) -> String {
+        switch reason {
+        case .pdfPageLimit:
+            return L("PDF 超过 25 页，已跳过识别")
+        case .pdfByteLimit:
+            return L("PDF 超过 50MB，已跳过识别")
+        case .imageByteLimit:
+            return L("图片超过 32MB，已跳过识别")
+        case .imagePixelLimit:
+            return L("图片分辨率超限，已跳过识别")
+        case .unsupportedItem:
+            return L("此项目不支持文字识别")
+        }
+    }
+
+    private static func failureReasonMessage(for outcome: ClipboardOCRExecutionOutcome?) -> String {
+        guard case .failed(let reason) = outcome else {
+            return L("识别失败")
+        }
+        switch reason {
+        case .sourceUnavailable:
+            return L("原文件不可用")
+        case .timedOut, .pageTimedOut:
+            return L("识别超时")
+        case .recognitionFailed:
+            return L("识别失败")
         }
     }
 
@@ -315,10 +649,12 @@ struct HistoryPreviewPopoverView: View {
     }
 
     private var previewChromeHeight: CGFloat {
-        let headerHeight: CGFloat = 41
-        let footerHeight: CGFloat = 41
-        let dividerHeight: CGFloat = 2
-        return headerHeight + footerHeight + dividerHeight
+        PreviewOCRChromeMetrics.totalChromeHeight(
+            item: item,
+            ocrResult: ocrResult,
+            ocrStatus: ocrStatus,
+            ocrOutcome: ocrOutcome
+        )
     }
 
     private var historyImageLoadRequest: HistoryPreviewImageLoadRequest? {
@@ -345,7 +681,7 @@ struct HistoryPreviewPopoverView: View {
 
     private var ocrToggleButton: some View {
         Group {
-            if item.type == .image || ocrResult != nil {
+            if item.type == .image || hasPDFReference || !trimmedOCRText.isEmpty {
                 Button {
                     isOCRHighlightEnabled.toggle()
                 } label: {
@@ -974,6 +1310,24 @@ private struct PreviewBadgeButtonStyle: ButtonStyle {
     }
 }
 
+@MainActor
+private enum PreviewSharingPickerPresenter {
+    static func present(item: Any) {
+        let mouseLocation = NSEvent.mouseLocation
+        let window = NSApp.windows.reversed().first(where: { $0.isVisible && $0.frame.contains(mouseLocation) })
+            ?? NSApp.keyWindow
+            ?? NSApp.mainWindow
+        guard let window,
+              let contentView = window.contentView else {
+            return
+        }
+        let picker = NSSharingServicePicker(items: [item])
+        let point = contentView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        let anchorRect = NSRect(x: point.x, y: point.y, width: 1, height: 1)
+        picker.show(relativeTo: anchorRect, of: contentView, preferredEdge: .minY)
+    }
+}
+
 private struct PreviewBadgeButtonBody: View {
     let configuration: PreviewBadgeButtonStyle.Configuration
     @State private var isHovered = false
@@ -983,7 +1337,7 @@ private struct PreviewBadgeButtonBody: View {
             .scaleEffect(configuration.isPressed ? 0.985 : (isHovered ? 1.01 : 1))
             .overlay {
                 Capsule()
-                    .fill(Color.white.opacity(configuration.isPressed ? 0.16 : (isHovered ? 0.08 : 0)))
+                    .fill(Color.primary.opacity(configuration.isPressed ? 0.14 : (isHovered ? 0.08 : 0)))
                     .allowsHitTesting(false)
             }
             .onHover { hovering in

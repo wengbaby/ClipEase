@@ -26,6 +26,7 @@ import Testing
     ) == nil)
 }
 
+@MainActor
 @Test func searchTextFieldBatchesSwiftUIStateCommitsWithinOneFrameBudget() {
     #expect(SearchTextField.textCommitDelayNanoseconds == 60_000_000)
 }

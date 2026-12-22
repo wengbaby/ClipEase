@@ -77,3 +77,46 @@ import Testing
     #expect(appliedResult == ClipboardOCRMatch(text: "", emails: [], phoneNumbers: [], urls: [], textRegions: []))
     #expect(!coordinator.hasInFlightTask(for: item.id))
 }
+
+@Test func ocrConcurrencyLimiterReturnsCancelledWhenTaskIsCancelledBeforeWaiting() async {
+    let limiter = ClipboardOCRConcurrencyLimiter(idleLimit: 1, interactiveLimit: 1)
+    let firstTurn = await limiter.waitForTurn()
+    #expect(firstTurn == .acquired)
+
+    let cancelledTask = Task {
+        await limiter.waitForTurn()
+    }
+    cancelledTask.cancel()
+    let cancelledTurn = await cancelledTask.value
+    #expect(cancelledTurn == .cancelled)
+
+    await limiter.finishTurn()
+    let nextTurn = await limiter.waitForTurn()
+    #expect(nextTurn == .acquired)
+    await limiter.finishTurn()
+}
+
+@Test @MainActor func ocrCoordinatorPreservesSkippedOutcomeDistinctFromFailure() async {
+    var unsupportedItem = ClipboardItem.text("plain", sourceApp: .clipease)
+    unsupportedItem.ocrStatus = .pending
+    let coordinator = HistoryOCRCoordinator(
+        limiter: ClipboardOCRConcurrencyLimiter(idleLimit: 1, interactiveLimit: 1)
+    )
+    var capturedOutcome: ClipboardOCRExecutionOutcome?
+    var capturedStatus: ClipboardOCRStatus?
+
+    coordinator.enqueue(
+        item: unsupportedItem,
+        sourceURL: URL(fileURLWithPath: "/tmp/plain.txt"),
+        setProcessing: { _ in },
+        applyResult: { _, status, _ in capturedStatus = status },
+        applyOutcome: { outcome, _ in capturedOutcome = outcome }
+    )
+
+    for _ in 0..<20 where capturedOutcome == nil {
+        try? await Task.sleep(nanoseconds: 1_000_000)
+    }
+
+    #expect(capturedOutcome == .skipped(.unsupportedItem))
+    #expect(capturedStatus == .failed)
+}

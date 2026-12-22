@@ -823,11 +823,13 @@ final class ClipboardHistorySaveWriter: @unchecked Sendable {
                 releaseStagedAttachments(mutation.stagedAttachmentReservations)
                 if case .upsert(let upsert) = mutation.repositoryMutation {
                     deletedItemCount += upsert.deletedIDs.count
-                    for id in upsert.deletedIDs {
-                        deletedItemRevision[id] = max(
-                            deletedItemRevision[id] ?? 0,
-                            mutation.revision
-                        )
+                    if unresolvedImportReceiptCount > 0 {
+                        for id in upsert.deletedIDs {
+                            deletedItemRevision[id] = max(
+                                deletedItemRevision[id] ?? 0,
+                                mutation.revision
+                            )
+                        }
                     }
                 }
             }
@@ -1069,8 +1071,10 @@ final class ClipboardHistorySaveWriter: @unchecked Sendable {
         latestRevision = revision
         let startedAt = CFAbsoluteTimeGetCurrent()
         try persistence.upsertItemOrThrow(item, deleting: deletedIDs, groups: groups)
-        for id in deletedIDs {
-            deletedItemRevision[id] = max(deletedItemRevision[id] ?? 0, revision)
+        if unresolvedImportReceiptCount > 0 {
+            for id in deletedIDs {
+                deletedItemRevision[id] = max(deletedItemRevision[id] ?? 0, revision)
+            }
         }
         compactDatabaseIfNeeded()
         let durationMS = (CFAbsoluteTimeGetCurrent() - startedAt) * 1_000
@@ -1143,8 +1147,10 @@ final class ClipboardHistorySaveWriter: @unchecked Sendable {
         latestRevision = revision
         let startedAt = CFAbsoluteTimeGetCurrent()
         let repositoryCleanup = try persistence.deleteItemsOrThrow(with: itemIDs, deletingGroups: groupIDs)
-        for id in itemIDs {
-            deletedItemRevision[id] = max(deletedItemRevision[id] ?? 0, revision)
+        if unresolvedImportReceiptCount > 0 {
+            for id in itemIDs {
+                deletedItemRevision[id] = max(deletedItemRevision[id] ?? 0, revision)
+            }
         }
         compactDatabaseIfNeeded()
         let durationMS = (CFAbsoluteTimeGetCurrent() - startedAt) * 1_000
@@ -1252,6 +1258,7 @@ final class ClipboardHistorySaveWriter: @unchecked Sendable {
         guard unresolvedImportReceiptCount == 0 else { return }
         fullSnapshotRevision = 0
         fullSnapshotItemIDs = []
+        deletedItemRevision.removeAll(keepingCapacity: true)
         retentionRestorationAuthorities.removeAll(keepingCapacity: true)
     }
 

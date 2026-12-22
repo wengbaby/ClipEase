@@ -67,3 +67,34 @@ import Testing
     try? await Task.sleep(nanoseconds: 1_150_000_000)
     #expect(item.title == afterCloseTitle)
 }
+
+@Test @MainActor func resumeIfPauseExpiredResumesImmediatelyWhenPastEndDate() {
+    let suiteName = "RecordingControllerTests.resumeIfPauseExpired"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defaults.removePersistentDomain(forName: suiteName)
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let controller = RecordingController(userDefaults: defaults)
+    controller.pause(for: 60, preset: nil)
+    #expect(controller.isPaused)
+
+    #expect(!controller.resumeIfPauseExpired(now: Date()))
+    #expect(controller.isPaused)
+
+    let future = Date().addingTimeInterval(120)
+    #expect(controller.resumeIfPauseExpired(now: future))
+    #expect(!controller.isPaused)
+    #expect(controller.pauseEndsAt == nil)
+}
+
+@Test @MainActor func pauseWithExtremeIntervalDoesNotOverflow() {
+    let suiteName = "RecordingControllerTests.extremeInterval"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defaults.removePersistentDomain(forName: suiteName)
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let controller = RecordingController(userDefaults: defaults)
+    controller.pause(for: TimeInterval.greatestFiniteMagnitude / 2, preset: nil)
+    #expect(controller.isPaused)
+    controller.setPaused(false)
+}
