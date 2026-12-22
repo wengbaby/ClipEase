@@ -76,6 +76,33 @@ import Testing
     #expect(counter.value == 3)
 }
 
+@Test func orphanedAttachmentCleanerAndHealthCheckerHandleRawHTMLCompanionFiles() throws {
+    let context = try AttachmentResourceScanTestContext()
+    defer { context.remove() }
+    try context.populate()
+
+    let richTextsDir = try ClipEaseStoragePaths.richTextsDirectory(fileManager: context.fileManager)
+    let referencedCompanion = richTextsDir.appendingPathComponent(".referenced.rtf.raw.html")
+    let orphanCompanion = richTextsDir.appendingPathComponent(".orphan-rich-text.rtf.raw.html")
+    try Data("<b>keep</b>".utf8).write(to: referencedCompanion)
+    try Data("<b>drop</b>".utf8).write(to: orphanCompanion)
+
+    let report = HistoryDataHealthChecker.check(
+        items: context.referencedItems,
+        fileManager: context.fileManager
+    )
+    // 3 原有孤立文件 + 1 个孤立 .raw.html（存活的 .referenced.rtf.raw.html 不被误报）
+    #expect(report.orphanedAttachmentFiles == 4)
+
+    let cleaned = OrphanedAttachmentCleaner.clean(
+        items: context.referencedItems,
+        fileManager: context.fileManager
+    )
+    #expect(cleaned.removedFiles == 4)
+    #expect(context.fileManager.fileExists(atPath: referencedCompanion.path))
+    #expect(!context.fileManager.fileExists(atPath: orphanCompanion.path))
+}
+
 private final class AttachmentResourceScanTestContext {
     let rootURL: URL
     let fileManager: AttachmentResourceScanFileManager

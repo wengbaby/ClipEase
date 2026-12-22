@@ -47,12 +47,15 @@ struct HistoryWindowView: View {
     @State private var selectionBeforeSearch: HistoryPreviewItem.ID?
     @State var appliedSearchQuery = ""
     @State var searchFocusRequestID = 0
+    @State var searchForceTextSyncRevision = 0
+    @State var tokenSuggestionState = SearchTokenSuggestionState()
+    @State private var tokenSuggestionPanelController = SearchTokenSuggestionPanelController()
     @State var pendingComposedSearchInputEvent: HistoryKeyboardPendingTextInputEvent?
     @State private var previewItemsState = HistoryWindowPreviewItemsState()
     @State private var previewBuildTask: Task<Void, Never>?
     @State private var previewBuildGeneration: UInt64 = 0
     @State private var deferredStartupTask: Task<Void, Never>?
-    @State private var searchVisibilityTask: Task<Void, Never>?
+    @State var railMutationToken = HistoryCardRailMutationToken.instant
     @State private var rememberSelectedItemTask: Task<Void, Never>?
     @State private var latestFocusRetryTask: Task<Void, Never>?
     @State private var hiddenResourceCheckpointTask: Task<Void, Never>?
@@ -108,8 +111,28 @@ struct HistoryWindowView: View {
     private let horizontalContentPadding: CGFloat = 28
     private let horizontalCardSpacing: CGFloat = HistoryWindowPanelMetrics.horizontalCardSpacing
     let historyCardWidth: CGFloat = HistoryWindowPanelMetrics.cardWidth
-    private let latestItemEntranceDuration: TimeInterval = 1.15
-    let latestItemEntranceSheenDuration: TimeInterval = 1.8
+    private let latestItemEntranceDuration: TimeInterval = 0.75
+    var latestItemEntranceSheenDuration: TimeInterval { motionSpec.cardEntranceSheenDuration }
+    var motionSpec: HistoryMotionSpec {
+        HistoryMotionSpec.resolve(
+            style: appearanceSettings.motionStyle,
+            reduceMotion: cachedReduceMotion
+        )
+    }
+
+    func emitRailMutation(_ intent: HistoryCardRailMutationIntent) {
+        railMutationToken = HistoryCardRailMutationToken(
+            revision: railMutationToken.revision &+ 1,
+            intent: intent
+        )
+    }
+
+    private var contentPresentationKind: Int {
+        if items.isEmpty && store.items.isEmpty { return 0 }
+        if items.isEmpty { return 1 }
+        if filteredItems.isEmpty { return 2 }
+        return 3
+    }
     private let pendingItemScrollMaxRetryCount = 6
     private let largeHistoryAnimationThreshold = 2_000
     private let historyRailWindowBufferItemCount = 6
@@ -509,66 +532,76 @@ struct HistoryWindowView: View {
             VStack(alignment: .leading, spacing: HistoryWindowPanelMetrics.toolbarRailSpacing) {
                 toolbar
 
-                if items.isEmpty && store.items.isEmpty {
-                    HistoryAllEmptyStateView()
-                } else if items.isEmpty {
-                    HistoryLoadingContentStateView()
-                } else if filteredItems.isEmpty {
-                    HistoryEmptyContentStateView(
-                        isSearchActive: isSearchActive,
-                        isSelectedGroupPinned: groupUIState.selectedGroup == .pinned,
-                        selectedGroupIDIsNotNil: selectedGroupID != nil,
-                        pinnedSystemGroupColor: systemGroupColor(.pinned)
-                    )
-                } else {
-                    historyRail
-                        .background(
-                            GeometryReader { proxy in
-                                Color.clear
-                                    .onAppear {
-                                        scheduleCardRailTopUpdate(
-                                            proxy.frame(in: .named("historyWindow")).minY
-                                        )
-                                    }
-                                    .onChange(of: proxy.frame(in: .named("historyWindow")).minY) { minY in
-                                        scheduleCardRailTopUpdate(minY)
-                                    }
-                            }
+                Group {
+                    if items.isEmpty && store.items.isEmpty {
+                        HistoryAllEmptyStateView()
+                            .transition(.opacity)
+                    } else if items.isEmpty {
+                        HistoryLoadingContentStateView()
+                            .transition(.opacity)
+                    } else if filteredItems.isEmpty {
+                        HistoryEmptyContentStateView(
+                            isSearchActive: isSearchActive,
+                            isSelectedGroupPinned: groupUIState.selectedGroup == .pinned,
+                            selectedGroupIDIsNotNil: selectedGroupID != nil,
+                            pinnedSystemGroupColor: systemGroupColor(.pinned)
                         )
-                        .onChange(of: viewportState.itemScrollRequestID) { _ in
-                            guard let pendingItemScrollID = viewportState.pendingItemScrollID else {
-                                return
-                            }
+                        .transition(.opacity)
+                    } else {
+                        historyRail
+                            .transition(.opacity)
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear
+                                        .onAppear {
+                                            scheduleCardRailTopUpdate(
+                                                proxy.frame(in: .named("historyWindow")).minY
+                                            )
+                                        }
+                                        .onChange(of: proxy.frame(in: .named("historyWindow")).minY) { minY in
+                                            scheduleCardRailTopUpdate(minY)
+                                        }
+                                }
+                            )
+                            .onChange(of: viewportState.itemScrollRequestID) { _ in
+                                guard let pendingItemScrollID = viewportState.pendingItemScrollID else {
+                                    return
+                                }
 
-                            if applyPendingItemScrollIfMeasured(pendingItemScrollID) {
-                                viewportState.clearPendingItemScroll(resetHorizontalOffset: true)
-                                return
-                            }
+                                if applyPendingItemScrollIfMeasured(pendingItemScrollID) {
+                                    viewportState.clearPendingItemScroll(resetHorizontalOffset: true)
+                                    return
+                                }
 
-                            guard !viewportState.isPreparingPendingItemScrollMeasurement,
-                                  viewportState.pendingItemScrollRetryCount < pendingItemScrollMaxRetryCount else {
-                                return
-                            }
+                                guard !viewportState.isPreparingPendingItemScrollMeasurement,
+                                      viewportState.pendingItemScrollRetryCount < pendingItemScrollMaxRetryCount else {
+                                    return
+                                }
 
-                            if let targetOffset = programmaticJumpTargetOffset(for: pendingItemScrollID) {
-                                _ = viewportState.beginPendingItemScrollMeasurement(maxRetryCount: pendingItemScrollMaxRetryCount)
-                                viewportStore.resetForLatestFocus(
-                                    offsetX: targetOffset,
-                                    width: viewportStore.visibleRect.width,
-                                    height: viewportStore.visibleRect.height
-                                )
+                                if let targetOffset = programmaticJumpTargetOffset(for: pendingItemScrollID) {
+                                    _ = viewportState.beginPendingItemScrollMeasurement(maxRetryCount: pendingItemScrollMaxRetryCount)
+                                    viewportStore.resetForLatestFocus(
+                                        offsetX: targetOffset,
+                                        width: viewportStore.visibleRect.width,
+                                        height: viewportStore.visibleRect.height
+                                    )
 
-                                Task { @MainActor in
-                                    await Task.yield()
-                                    guard self.viewportState.pendingItemScrollID == pendingItemScrollID else {
-                                        return
+                                    Task { @MainActor in
+                                        await Task.yield()
+                                        guard self.viewportState.pendingItemScrollID == pendingItemScrollID else {
+                                            return
+                                        }
+                                        self.viewportState.finishPendingItemScrollMeasurement()
+                                        self.viewportState.itemScrollRequestID = UUID()
                                     }
-                                    self.viewportState.finishPendingItemScrollMeasurement()
-                                    self.viewportState.itemScrollRequestID = UUID()
                                 }
                             }
-                        }
+                    }
                 }
+                .animation(
+                    isSearchActive ? nil : .easeOut(duration: motionSpec.emptyStateFadeDuration),
+                    value: contentPresentationKind
+                )
             }
             .padding(.top, HistoryWindowPanelMetrics.topPadding)
         }
@@ -633,17 +666,21 @@ struct HistoryWindowView: View {
         .coordinateSpace(name: "historyWindow")
         .onChange(of: viewportState.searchControlScreenFrame) { _ in
             refreshSearchInteractionScreenFrames()
+            syncSearchTokenSuggestionPanel()
         }
         .onChange(of: searchUIState.isFilterPanelPresented) { isPresented in
             refreshSearchInteractionScreenFrames()
-            if !isPresented,
-               searchUIState.isVisible,
-               !searchUIState.hasHandedOffFocusToCard {
+            if isPresented {
+                tokenSuggestionState.hideKeepingDismissed()
+                hideSearchTokenSuggestionPanel()
+            } else if searchUIState.isVisible,
+                      !searchUIState.hasHandedOffFocusToCard {
                 focusSearchField()
             }
         }
         .onChange(of: hostWindow) { _ in
             refreshSearchInteractionScreenFrames()
+            syncSearchTokenSuggestionPanel()
         }
         .onAppear {
             scheduleInitialAppearanceWork()
@@ -653,8 +690,9 @@ struct HistoryWindowView: View {
             closeInactiveSearchBeforeHiding()
             cancelPresentationWorkForHide()
             searchCoordinator.cancelAll()
-            searchVisibilityTask?.cancel()
             assetPreheater.setEnabled(false)
+            tokenSuggestionState.reset()
+            hideSearchTokenSuggestionPanel(animated: false)
             previewCoordinator.cancelFollow()
             rememberSelectedItemTask?.cancel()
             latestFocusRetryTask?.cancel()
@@ -693,6 +731,8 @@ struct HistoryWindowView: View {
                 warmPreviewItemsForPreloadedHiddenWindowIfNeeded()
                 schedulePreheatVisibleAssets()
             } else {
+                tokenSuggestionState.reset()
+                hideSearchTokenSuggestionPanel(animated: false)
                 noteHistoryWindowHidden()
             }
         }
@@ -734,11 +774,6 @@ struct HistoryWindowView: View {
             } else {
                 syncScrollScopeForSearchState(isSearchActive: true)
                 scheduleSearchUpdate(debounceNanoseconds: isSearchTextComposing ? 300_000_000 : 180_000_000)
-            }
-        }
-        .onChange(of: isSearchTextComposing) { isComposing in
-            if !isComposing {
-                scheduleSearchUpdate(debounceNanoseconds: 60_000_000)
             }
         }
         .onChange(of: searchUIState.criteria) { _ in
@@ -812,6 +847,10 @@ struct HistoryWindowView: View {
             cancelPendingGroupRename()
             closeGroupAppearanceLayer()
             closeInactiveSearchBeforeHiding()
+            releaseSearchFocusForHiding()
+        }
+        .onChange(of: inputState.windowShowFocusRequestID) { _ in
+            prepareImmediateCardFocusForShow()
         }
         .onChange(of: selectedItemID) { _ in
             rememberSelectedItem()
@@ -831,6 +870,8 @@ struct HistoryWindowView: View {
         .onChange(of: searchUIState.isVisible) { isVisible in
             if !isVisible {
                 searchUIState.isFilterPanelPresented = false
+                tokenSuggestionState.reset()
+                hideSearchTokenSuggestionPanel()
             }
             inputState.setSearchVisible(isVisible)
             updateSearchFieldPresentation(isVisible: isVisible)
@@ -929,10 +970,14 @@ struct HistoryWindowView: View {
     }
 
     private func playEntranceAnimation(for id: ClipboardItem.ID) {
+        let sheenDuration = motionSpec.cardEntranceSheenDuration
+        guard sheenDuration > 0 else {
+            return
+        }
         let interactionStore = cardInteractionStore
         interactionStore.startEntranceAnimation(for: id, startTime: Date().timeIntervalSinceReferenceDate)
         interactionStore.entranceSheenClearTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(latestItemEntranceSheenDuration * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(sheenDuration * 1_000_000_000))
             guard !Task.isCancelled else {
                 return
             }
@@ -940,14 +985,12 @@ struct HistoryWindowView: View {
             interactionStore.finishEntranceSheen(for: id)
         }
         interactionStore.enteringItemClearTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(latestItemEntranceDuration * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(sheenDuration * 1_000_000_000))
             guard !Task.isCancelled else {
                 return
             }
 
-            withAnimation(.easeOut(duration: 0.20)) {
-                interactionStore.finishEntering(for: id)
-            }
+            interactionStore.finishEntering(for: id)
         }
     }
 
@@ -973,6 +1016,7 @@ struct HistoryWindowView: View {
                 tintColor: selectedGroupFill(allHistoryGroupColor),
                 idleFillOpacity: toolbarGlassControlStyle.idleFillOpacity
             )
+            .animation(.easeOut(duration: motionSpec.groupSelectionDuration), value: isSelected)
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -991,8 +1035,9 @@ struct HistoryWindowView: View {
     var searchToggleButton: some View {
         Button(action: toggleSearch) {
             HStack(spacing: 5) {
-                Image(systemName: searchUIState.isVisible ? "xmark" : "magnifyingglass")
+                searchToggleIcon
                     .font(.system(size: 12, weight: .semibold))
+                    .animation(.easeOut(duration: motionSpec.searchControlTransitionDuration), value: searchUIState.isVisible)
 
                 Text(L("搜索"))
                     .font(toolbarButtonTypography.swiftUIFont)
@@ -1021,6 +1066,18 @@ struct HistoryWindowView: View {
                 }
             )
         )
+    }
+
+    @ViewBuilder
+    private var searchToggleIcon: some View {
+        if #available(macOS 14.0, *), motionSpec.allowsSpatialMotion {
+            Image(systemName: searchUIState.isVisible ? "xmark" : "magnifyingglass")
+                .contentTransition(.symbolEffect(.replace))
+        } else {
+            Image(systemName: searchUIState.isVisible ? "xmark" : "magnifyingglass")
+                .id(searchUIState.isVisible ? "search-xmark" : "search-glass")
+                .transition(.opacity)
+        }
     }
 
     var newGroupButton: some View {
@@ -1064,6 +1121,7 @@ struct HistoryWindowView: View {
                 tintColor: selectedGroupFill(color),
                 idleFillOpacity: toolbarGlassControlStyle.idleFillOpacity
             )
+            .animation(.easeOut(duration: motionSpec.groupSelectionDuration), value: isSelected)
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -1329,6 +1387,7 @@ struct HistoryWindowView: View {
                         tintColor: selectedGroupFill(Color.clipeaseHex(group.colorHex)),
                         idleFillOpacity: toolbarGlassControlStyle.idleFillOpacity
                     )
+                    .animation(.easeOut(duration: motionSpec.groupSelectionDuration), value: isSelected)
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
@@ -2929,6 +2988,9 @@ struct HistoryWindowView: View {
         let startedAt = CFAbsoluteTimeGetCurrent()
         let fallbackID = selectionBeforeSearch ?? selectedItemID
         let shouldFocusTextInput = searchUIState.clearTextAndFilters(trigger: "search.clearButton")
+        searchForceTextSyncRevision &+= 1
+        tokenSuggestionState.reset()
+        hideSearchTokenSuggestionPanel()
         isSearchFocused = shouldFocusTextInput
         inputState.setTextInputFocused(shouldFocusTextInput)
         restoreSelectionAfterClearingSearch(preferredID: fallbackID)
@@ -2950,10 +3012,8 @@ struct HistoryWindowView: View {
     }
 
     private func updateSearchFieldPresentation(isVisible: Bool) {
-        searchVisibilityTask?.cancel()
-        searchVisibilityTask = nil
-        let duration = cachedReduceMotion ? 0.12 : 0.22
-        withAnimation(.easeInOut(duration: duration)) {
+        let animation = isVisible ? motionSpec.searchExpandAnimation : motionSpec.searchCollapseAnimation
+        withAnimation(animation) {
             searchUIState.isFieldLayoutVisible = isVisible
             searchUIState.isFieldVisualVisible = isVisible
         }
@@ -3015,6 +3075,26 @@ struct HistoryWindowView: View {
         }
 
         closeSearch()
+    }
+
+    private func releaseSearchFocusForHiding() {
+        if isSearchFocused || inputState.isTextInputFocusedSnapshot || searchUIState.hasHandedOffFocusToCard {
+            isSearchFocused = false
+            searchUIState.hasHandedOffFocusToCard = false
+            inputState.setTextInputFocused(false)
+            inputState.setSearchHasHandedOffFocusToCard(false)
+        }
+        if hostWindow?.firstResponder is NSTextView {
+            hostWindow?.makeFirstResponder(nil)
+        }
+    }
+
+    private func prepareImmediateCardFocusForShow() {
+        releaseSearchFocusForHiding()
+        if selectedItemID == nil,
+           let fallbackID = rememberedSelectionFallbackID() ?? filteredItems.first?.id {
+            selectedItemID = fallbackID
+        }
     }
 
     private func openSearch() {
@@ -3165,6 +3245,206 @@ struct HistoryWindowView: View {
             orderedKinds: searchTokens.map(\.kind)
         )
         focusSearchField()
+    }
+
+    func selectSearchTokenKind(_ kind: HistorySearchTokenKind?) {
+        searchUIState.isFilterPanelPresented = false
+        searchUIState.selectedTokenKind = kind
+        if kind != nil {
+            tokenSuggestionState.hideKeepingDismissed()
+            hideSearchTokenSuggestionPanel()
+        }
+        // 已处于搜索框聚焦态且未交接卡片时，不重复 bump searchFocusRequestID 触发延迟移光标打断 IME。
+        if !isSearchFocused || searchUIState.hasHandedOffFocusToCard {
+            focusSearchField()
+        }
+    }
+
+    func replaceAllSearchWithText(_ newText: String) {
+        searchUIState.criteria = HistorySearchCriteria()
+        searchUIState.selectedTokenKind = nil
+        searchUIState.text = newText
+        searchForceTextSyncRevision &+= 1
+        tokenSuggestionState.reset()
+        updateSearchTokenSuggestions(
+            trailingText: newText,
+            cursorUTF16: (newText as NSString).length,
+            selectionLength: 0,
+            hasMarkedText: false
+        )
+        focusSearchField()
+    }
+
+    func updateSearchTokenSuggestions(
+        trailingText: String,
+        cursorUTF16: Int,
+        selectionLength: Int,
+        hasMarkedText: Bool
+    ) {
+        func clearIfNeeded(resetDismissed: Bool) {
+            if resetDismissed {
+                if tokenSuggestionState.isVisible || tokenSuggestionState.dismissedQuery != nil {
+                    tokenSuggestionState.reset()
+                }
+            } else if tokenSuggestionState.isVisible {
+                tokenSuggestionState.hideKeepingDismissed()
+            }
+            if inputState.isSearchTokenSuggestionMenuVisibleSnapshot {
+                hideSearchTokenSuggestionPanel()
+            }
+        }
+
+        // 中文输入法组合态（含搜狗/苹果拼音等）直接屏蔽下拉；
+        // 不再依赖 TIS 输入源语言（搜狗切「英」模式仍回报 zh-Hans），改为按「非组合态 + 严格词边界 + 纯 ASCII 字母/数字」精确判定。
+        guard inputState.isWindowVisibleSnapshot,
+              searchUIState.isVisible,
+              !searchUIState.isFilterPanelPresented,
+              !searchUIState.hasHandedOffFocusToCard,
+              searchUIState.selectedTokenKind == nil,
+              !hasMarkedText else {
+            clearIfNeeded(resetDismissed: true)
+            return
+        }
+
+        let context = SearchTokenSuggestionEngine.extractTrailingQuery(
+            from: trailingText,
+            cursorUTF16Location: cursorUTF16,
+            selectionLength: selectionLength
+        )
+        guard let context else {
+            clearIfNeeded(resetDismissed: true)
+            return
+        }
+
+        if let dismissed = tokenSuggestionState.dismissedQuery, dismissed != context.query {
+            tokenSuggestionState.dismissedQuery = nil
+        }
+        if tokenSuggestionState.dismissedQuery == context.query {
+            clearIfNeeded(resetDismissed: false)
+            return
+        }
+
+        let candidates = SearchTokenSuggestionEngine.candidates(
+            sourceAppFilterOptions: previewItemsState.sourceAppFilterOptions,
+            customGroups: store.groups
+        )
+        let excluded = SearchTokenSuggestionEngine.activeKinds(from: searchUIState.criteria)
+        let matched = SearchTokenSuggestionEngine.match(
+            query: context.query,
+            candidates: candidates,
+            excludedKinds: excluded
+        )
+
+        guard !matched.isEmpty else {
+            clearIfNeeded(resetDismissed: false)
+            return
+        }
+
+        tokenSuggestionState.activeQuery = context.query
+        tokenSuggestionState.activeQueryRange = context.range
+        tokenSuggestionState.activeTrailingText = trailingText
+        tokenSuggestionState.items = matched
+        if tokenSuggestionState.highlightedIndex >= matched.count {
+            tokenSuggestionState.highlightedIndex = 0
+        }
+        syncSearchTokenSuggestionPanel()
+    }
+
+    func moveSearchTokenSuggestionSelection(delta: Int) -> Bool {
+        guard tokenSuggestionState.moveSelection(delta: delta) else {
+            return false
+        }
+        syncSearchTokenSuggestionPanel()
+        return true
+    }
+
+    func acceptHighlightedSearchTokenSuggestion() -> Bool {
+        guard let item = tokenSuggestionState.highlightedItem else {
+            return false
+        }
+        acceptSearchTokenSuggestion(item)
+        return true
+    }
+
+    func dismissSearchTokenSuggestions() -> Bool {
+        guard tokenSuggestionState.isVisible else {
+            return false
+        }
+        tokenSuggestionState.dismissCurrent()
+        hideSearchTokenSuggestionPanel()
+        return true
+    }
+
+    func acceptSearchTokenSuggestion(_ item: SearchTokenSuggestionItem) {
+        // 优先使用联想触发瞬间的实时 trailingText，避免 60ms 防抖未提交时按 Enter 导致末尾词残留。
+        let currentText = tokenSuggestionState.activeTrailingText ?? searchUIState.text
+        let remainingText: String
+        if let range = tokenSuggestionState.activeQueryRange {
+            remainingText = SearchTokenSuggestionEngine.removingTrailingQuery(from: currentText, range: range)
+        } else if let context = SearchTokenSuggestionEngine.extractTrailingQuery(from: currentText) {
+            remainingText = SearchTokenSuggestionEngine.removingTrailingQuery(from: currentText, range: context.range)
+        } else {
+            remainingText = currentText
+        }
+
+        switch item.kind {
+        case .type(let type):
+            if !searchUIState.criteria.types.contains(type) {
+                toggleSearchType(type)
+            }
+        case .sourceApp(let appName):
+            if !searchUIState.criteria.sourceAppNames.contains(appName) {
+                toggleSearchSourceApp(appName)
+            }
+        case .date(let range):
+            if !searchUIState.criteria.dateRanges.contains(range) {
+                toggleSearchDateRange(range)
+            }
+        case .group(let group):
+            if !searchUIState.criteria.groups.contains(group) {
+                toggleSearchGroup(group)
+            }
+        }
+
+        searchUIState.selectedTokenKind = nil
+        searchUIState.text = remainingText
+        searchForceTextSyncRevision &+= 1
+        tokenSuggestionState.reset()
+        hideSearchTokenSuggestionPanel()
+        focusSearchField()
+    }
+
+    func syncSearchTokenSuggestionPanel() {
+        let shouldShow = inputState.isWindowVisibleSnapshot
+            && searchUIState.isVisible
+            && !searchUIState.isFilterPanelPresented
+            && !searchUIState.hasHandedOffFocusToCard
+            && searchUIState.selectedTokenKind == nil
+            && !isSearchTextComposing
+            && tokenSuggestionState.isVisible
+
+        inputState.setSearchTokenSuggestionMenuVisible(shouldShow)
+        tokenSuggestionPanelController.update(
+            isVisible: shouldShow,
+            items: tokenSuggestionState.items,
+            highlightedIndex: tokenSuggestionState.highlightedIndex,
+            anchorScreenRect: viewportState.searchControlScreenFrame,
+            parentWindow: hostWindow,
+            onHover: { nextIndex in
+                if tokenSuggestionState.highlightedIndex != nextIndex {
+                    tokenSuggestionState.highlightedIndex = nextIndex
+                    syncSearchTokenSuggestionPanel()
+                }
+            },
+            onSelect: { item in
+                acceptSearchTokenSuggestion(item)
+            }
+        )
+    }
+
+    func hideSearchTokenSuggestionPanel(animated: Bool = true) {
+        inputState.setSearchTokenSuggestionMenuVisible(false)
+        tokenSuggestionPanelController.hide(animated: animated)
     }
 
     private func schedulePreviewItemsRebuild(from sourceItems: [ClipboardItem]) {
@@ -3339,16 +3619,10 @@ struct HistoryWindowView: View {
                         "mode": applySummary.mode.diagnosticsValue
                     ]
                 )
-                var transaction = Transaction()
                 let shouldAnimateRebuild = inputState.isWindowPresentedSnapshot && shouldAnimateHistoryRailChange(
                     sourceItemCount: sourceItems.count,
                     renderedItemCount: applySummary.resultCount
                 )
-                if shouldAnimateRebuild {
-                    transaction.animation = .easeOut(duration: focusState.pendingLatestFocusItemID != nil ? 0.30 : 0.18)
-                } else {
-                    transaction.disablesAnimations = true
-                }
                 let insertedEntranceID: ClipboardItem.ID?
                 switch rebuildResult {
                 case .prepend(let insertedItems, _, _, _, _)
@@ -3358,9 +3632,10 @@ struct HistoryWindowView: View {
                     insertedEntranceID = nil
                 }
 
-                withTransaction(transaction) {
-                    previewItemsState.applyRebuildItems(rebuildResult)
+                if let insertedEntranceID {
+                    emitRailMutation(.discreteInsert([insertedEntranceID]))
                 }
+                previewItemsState.applyRebuildItems(rebuildResult)
                 if let insertedEntranceID {
                     playEntranceAnimation(for: insertedEntranceID)
                 }
@@ -4051,6 +4326,8 @@ struct HistoryWindowView: View {
                 restoreOffset: false
             )
             resetFiltersForLatestItemFocus()
+        } else {
+            releaseSearchFocusForHiding()
         }
 
         applyViewportIntent(plan.viewport, useStoreOrder: usesStoreOrder)
@@ -4676,6 +4953,10 @@ struct HistoryWindowView: View {
 
     func synchronizeSearchTextFieldFocus(_ isFocused: Bool) {
         if isFocused {
+            // 去重：已经聚焦且未交接卡片时，不重复写入 @State 触发 SwiftUI 重绘干扰 IME。
+            guard !isSearchFocused || searchUIState.hasHandedOffFocusToCard else {
+                return
+            }
             applySearchFocusTransition(
                 .searchFieldFocused,
                 hasSearchResult: filteredItems.first != nil,
@@ -4684,6 +4965,8 @@ struct HistoryWindowView: View {
         } else {
             isSearchFocused = false
             inputState.setTextInputFocused(false)
+            tokenSuggestionState.hideKeepingDismissed()
+            hideSearchTokenSuggestionPanel()
         }
     }
 
@@ -5268,7 +5551,8 @@ final class HistoryScrollCoordinator {
         }
 
         cancelWheelAnimation()
-        if animated {
+        let scrollDuration = HistoryMotionSpec.current.programmaticScrollDuration
+        if animated, scrollDuration > 0 {
             animatedScrollGeneration &+= 1
             let generation = animatedScrollGeneration
             if abs(nextX - clipView.bounds.minX) <= HistoryWindowPanelMetrics.itemStride * 3 {
@@ -5285,8 +5569,8 @@ final class HistoryScrollCoordinator {
                 self.pendingOffsetPreservesUntilWide = false
             }
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.26
-                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+                context.duration = scrollDuration
+                context.timingFunction = HistoryMotionCurve.easeOutExpo.timingFunction
                 clipView.animator().setBoundsOrigin(NSPoint(x: nextX, y: clipView.bounds.minY))
             } completionHandler: { [weak self, weak scrollView, weak clipView] in
                 MainActor.assumeIsolated {

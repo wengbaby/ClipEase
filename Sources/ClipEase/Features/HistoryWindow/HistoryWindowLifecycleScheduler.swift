@@ -62,7 +62,7 @@ enum HistoryWindowLifecycleScheduler {
     }
 
     static func shouldMakeKeyBeforeAnimation(shouldAnimate: Bool) -> Bool {
-        !shouldAnimate
+        true
     }
 
     static func shouldRasterizeContentDuringWindowAnimation(shouldAnimate: Bool) -> Bool {
@@ -117,9 +117,13 @@ enum HistoryWindowLifecycleScheduler {
 
     static func shouldCloseOnToggle(
         isPanelOrdered: Bool,
-        isWindowVisible: Bool
+        isWindowVisible: Bool,
+        isClosing: Bool = false
     ) -> Bool {
-        isPanelOrdered || isWindowVisible
+        guard !isClosing else {
+            return false
+        }
+        return isPanelOrdered || isWindowVisible
     }
 
     static func shouldOrderPanelBeforeOpen(
@@ -162,7 +166,7 @@ enum HistoryWindowLifecycleScheduler {
     }
 
     static func shouldStartKeyboardEventTapBeforeOrdering(shouldAnimate: Bool) -> Bool {
-        false
+        true
     }
 
     static func shouldStartKeyboardEventTapWhenFinishingShow(shouldAnimate: Bool) -> Bool {
@@ -170,7 +174,7 @@ enum HistoryWindowLifecycleScheduler {
     }
 
     static func shouldStartKeyboardEventTapDuringPresentationRecovery(shouldAnimate: Bool) -> Bool {
-        shouldAnimate
+        false
     }
 
     static func shouldApplyHiddenFrame(

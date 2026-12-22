@@ -16,6 +16,32 @@ enum URLParser {
         return nil
     }
 
+    /// 校验外部打开/反序列化链路中的链接 URL，严格仅放行 http/https 且具备非空 host 且无控制字符。
+    static func safeExternalHTTPURL(from url: URL?) -> URL? {
+        guard let url else {
+            return nil
+        }
+        return safeExternalHTTPURL(from: url.absoluteString)
+    }
+
+    static func safeExternalHTTPURL(from rawString: String?) -> URL? {
+        guard let rawString else {
+            return nil
+        }
+        let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.rangeOfCharacter(from: .controlCharacters) == nil,
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host(percentEncoded: false),
+              !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
     private static func hasExplicitHTTPScheme(_ candidate: String) -> Bool {
         let lowercased = candidate.lowercased()
         return lowercased.hasPrefix("http://") || lowercased.hasPrefix("https://")

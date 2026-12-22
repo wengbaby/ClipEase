@@ -159,12 +159,11 @@ final class PasteExecutor {
     }
 
     func copyTextToPasteboard(_ text: String) -> PasteboardCopyResult {
-        let normalizedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedText.isEmpty else {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .failed(L("没有可复制的文本"))
         }
 
-        guard clipboardWriter.writeText(normalizedText) else {
+        guard clipboardWriter.writeText(text) else {
             return .failed(L("无法写入剪贴板"))
         }
         return .copied

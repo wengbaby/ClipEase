@@ -53,7 +53,7 @@ final class AppMenuController: NSObject {
     ) {
         closeHistoryWindowIfNeeded()
         let wrappedOnCreated: ((ClipboardItem) -> Void)? = { [weak self] item in
-            _ = self?.pasteExecutor.copyTextToPasteboard(item.text)
+            _ = self?.pasteExecutor.copyToPasteboard(item)
             onCreated?(item)
         }
         let editorController = Self.makeCreateTextEditorForTesting(
@@ -79,23 +79,38 @@ final class AppMenuController: NSObject {
     ) -> RichTextEditorController {
         RichTextEditorController(
             groups: historyStore.groups,
-            selectedGroupID: defaultGroupID
-        ) { [weak historyStore] data, plainText, selectedGroupID in
-            guard let historyStore else {
-                return nil
-            }
+            selectedGroupID: defaultGroupID,
+            onCreate: { [weak historyStore] data, plainText, selectedGroupID in
+                guard let historyStore else {
+                    return nil
+                }
 
-            let createdItem = try await historyStore.addRichText(
-                data,
-                plainText: plainText,
-                sourceApp: .clipease,
-                groupID: selectedGroupID
-            )
-            if let createdItem {
-                onCreated?(createdItem)
+                let createdItem = try await historyStore.addRichText(
+                    data,
+                    plainText: plainText,
+                    sourceApp: .clipease,
+                    groupID: selectedGroupID
+                )
+                if let createdItem {
+                    onCreated?(createdItem)
+                }
+                return createdItem
+            },
+            onCreatePlainText: { [weak historyStore] plainText, selectedGroupID in
+                guard let historyStore else {
+                    return nil
+                }
+                let createdItem = historyStore.addText(
+                    plainText,
+                    sourceApp: .clipease,
+                    groupID: selectedGroupID
+                )
+                if let createdItem {
+                    onCreated?(createdItem)
+                }
+                return createdItem
             }
-            return createdItem
-        }
+        )
     }
 
     func editItem(

@@ -67,6 +67,10 @@ final class HistoryCardCollectionViewItem: NSCollectionViewItem {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        if let layer = view.layer {
+            HistoryMotionLayerAnimator.resetLayer(layer, restoreCenterAnchor: true)
+        }
+        view.alphaValue = 1
         viewModel.resetForReuse()
         syncLayerZPosition()
     }
@@ -78,9 +82,13 @@ private struct HistoryCardCellHostView: View {
 
     var body: some View {
         if let item = viewModel.item {
-            let presentation = HistoryCardPresentationPolicy.resolve(viewModel.visualState)
-            let isShowingEntranceSheen = viewModel.isShowingEntranceSheen && presentation.showsEntranceSheen
+            let spec = viewModel.motionSpec
+            let presentation = HistoryCardPresentationPolicy.resolve(viewModel.visualState, motionSpec: spec)
+            let isShowingEntranceSheen = viewModel.isShowingEntranceSheen
+                && presentation.showsEntranceSheen
+                && spec.cardEntranceSheenDuration > 0
             let cardScale = CGFloat(presentation.scale)
+            let allowsTransition = !viewModel.isReuseTransitionSuppressed
 
             HistoryCardView(
                 item: item,
@@ -94,6 +102,8 @@ private struct HistoryCardCellHostView: View {
                 visualState: viewModel.visualState,
                 groupIconName: viewModel.groupIconName,
                 groupColorHex: viewModel.groupColorHex,
+                motionSpec: spec,
+                suppressesMicroTransitions: viewModel.isReuseTransitionSuppressed,
                 onClick: {
                     callbacksProvider()?.onClick(item)
                 },
@@ -131,24 +141,31 @@ private struct HistoryCardCellHostView: View {
                             : (viewModel.isSelected ? Color(red: 0.18, green: 0.55, blue: 1.0).opacity(0.92) : Color.black.opacity(0.08)),
                         lineWidth: presentation.borderWidth
                     )
+                    .animation(
+                        allowsTransition ? .easeOut(duration: spec.cardFocusTransitionDuration) : nil,
+                        value: viewModel.isSelected
+                    )
                     .allowsHitTesting(false)
             }
             .overlay {
-                if presentation.focusRingWidth > 0 {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(Color(red: 0.08, green: 0.38, blue: 0.90), lineWidth: presentation.focusRingWidth)
-                        .padding(-4)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .stroke(Color.white.opacity(0.92), lineWidth: 1)
-                                .padding(2)
-                        }
-                        .allowsHitTesting(false)
-                }
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(Color(red: 0.08, green: 0.38, blue: 0.90), lineWidth: max(presentation.focusRingWidth, 3))
+                    .padding(-4)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(Color.white.opacity(0.92), lineWidth: 1)
+                            .padding(2)
+                    }
+                    .opacity(presentation.focusRingWidth > 0 ? 1 : 0)
+                    .animation(
+                        allowsTransition ? .easeOut(duration: spec.cardFocusTransitionDuration) : nil,
+                        value: presentation.focusRingWidth > 0
+                    )
+                    .allowsHitTesting(false)
             }
             .overlay {
                 if isShowingEntranceSheen {
-                    HistoryCardEntranceSheen(
+                    HistoryCardEntranceSheenLayerView(
                         startTime: viewModel.entranceSheenStartTime,
                         duration: viewModel.entranceSheenDuration
                     )
@@ -157,6 +174,14 @@ private struct HistoryCardCellHostView: View {
                 }
             }
             .scaleEffect(cardScale, anchor: .center)
+            .animation(
+                allowsTransition
+                    ? (viewModel.isPressed
+                        ? .easeOut(duration: spec.cardPressDownDuration)
+                        : spec.cardPressReleaseAnimation)
+                    : nil,
+                value: viewModel.isPressed
+            )
             .contentShape(Rectangle())
         } else {
             Color.clear

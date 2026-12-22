@@ -450,19 +450,28 @@ final class ClipboardHistoryStore: ObservableObject {
         schedulePendingOCRRecoveryIfNeeded()
     }
 
-    func addText(_ text: String, sourceApp: SourceAppInfo) {
+    @discardableResult
+    func addText(
+        _ text: String,
+        sourceApp: SourceAppInfo,
+        groupID: ClipboardGroup.ID? = nil
+    ) -> ClipboardItem? {
         let normalizedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedText.isEmpty else {
-            return
+            return nil
         }
 
-        let item: ClipboardItem
+        var item: ClipboardItem
         if let hex = ColorParser.hexColor(from: normalizedText) {
             item = .color(hex, sourceApp: sourceApp)
         } else if let url = URLParser.url(from: normalizedText) {
             item = .link(url, originalText: normalizedText, sourceApp: sourceApp)
         } else {
             item = .text(normalizedText, sourceApp: sourceApp)
+        }
+        if let groupID, groupIndexByID[groupID] != nil {
+            item.groupID = groupID
+            item.groupedAt = Date()
         }
 
         let upsertResult = upsertClipboardItem(item)
@@ -475,6 +484,7 @@ final class ClipboardHistoryStore: ObservableObject {
         }
 
         playExternalCopyFeedbackIfNeeded(for: upsertedItem)
+        return upsertedItem
     }
 
     func consumeLatestItemFocusRequest() -> ClipboardItemFocusRequest? {

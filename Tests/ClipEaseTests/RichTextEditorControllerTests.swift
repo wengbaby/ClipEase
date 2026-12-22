@@ -122,6 +122,48 @@ import Testing
 }
 
 @MainActor
+@Test func richTextEditorEscClosesCorruptedRichTextWithoutSavePrompt() {
+    let item = ClipboardItem.richText(
+        plainText: "损坏富文本回退内容",
+        fileName: "broken.rtf",
+        sourceApp: .clipease
+    )
+    let controller = RichTextEditorController(
+        mode: .edit(item),
+        richTextDataProvider: { _ in nil }
+    )
+
+    #expect(controller.cancelOperationForTesting())
+    #expect(controller.didCloseAfterSaveForTesting)
+    #expect(controller.closeCountForTesting == 0)
+}
+
+@MainActor
+@Test func richTextEditorCreatePlainTextUsesPlainTextCallbackWithoutRTFSerialization() async {
+    var serializerCalled = false
+    var createdPlainText: String?
+    let controller = RichTextEditorController(
+        mode: .create,
+        onCreatePlainText: { text, _ in
+            createdPlainText = text
+            return ClipboardItem.text(text, sourceApp: .clipease)
+        },
+        richTextSerializer: { _ in
+            serializerCalled = true
+            return Data()
+        }
+    )
+
+    controller.setDraftForTesting("纯文本新建内容")
+    await controller.savePlainTextForTesting()
+
+    #expect(!serializerCalled)
+    #expect(createdPlainText == "纯文本新建内容")
+    #expect(controller.lastSavedItemForTesting?.richTextFileName == nil)
+    #expect(controller.closeCountForTesting == 1)
+}
+
+@MainActor
 private final class ContinuationBox {
     private var continuation: CheckedContinuation<Void, Never>?
 

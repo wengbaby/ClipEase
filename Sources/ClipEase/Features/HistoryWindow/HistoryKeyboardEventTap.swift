@@ -33,6 +33,7 @@ enum HistoryKeyboardEventPassThroughPolicy {
 
 private struct HistoryKeyboardFirstResponderActivity {
     let isTextActive: Bool
+    let isTextComposing: Bool
     let isButtonActive: Bool
 }
 
@@ -71,9 +72,11 @@ private final class HistoryKeyboardEventTapWindowState: HistoryKeyboardInputOwne
     }
 
     func firstResponderActivity() -> HistoryKeyboardFirstResponderActivity {
-        HistoryKeyboardFirstResponderActivity(
-            isTextActive: historyWindow?.firstResponder is NSTextView ||
-                NSApp?.keyWindow?.firstResponder is NSTextView,
+        let keyTextView = (NSApp?.keyWindow?.firstResponder as? NSTextView)
+            ?? (historyWindow?.firstResponder as? NSTextView)
+        return HistoryKeyboardFirstResponderActivity(
+            isTextActive: keyTextView != nil,
+            isTextComposing: keyTextView?.hasMarkedText() == true,
             isButtonActive: historyWindow?.firstResponder is NSButton ||
                 NSApp?.keyWindow?.firstResponder is NSButton
         )
@@ -220,8 +223,11 @@ final class HistoryKeyboardEventTap {
         windowState.historyWindow = window
     }
 
-    static func shouldHandleEvent(isWindowPresented: Bool) -> Bool {
-        isWindowPresented
+    static func shouldHandleEvent(
+        isWindowPresented: Bool,
+        isOpenAnimationActive: Bool = false
+    ) -> Bool {
+        isWindowPresented || isOpenAnimationActive
     }
 
     @MainActor
@@ -305,14 +311,20 @@ final class HistoryKeyboardEventTap {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             if lifecycleState == .active,
-               inputState?.isWindowPresentedSnapshot == true,
+               Self.shouldHandleEvent(
+                   isWindowPresented: inputState?.isWindowPresentedSnapshot == true,
+                   isOpenAnimationActive: inputState?.isOpenAnimationActiveSnapshot == true
+               ),
                let eventTap {
                 backend.setEnabled(true, for: eventTap)
             }
             return Unmanaged.passUnretained(event)
 
         default:
-            guard Self.shouldHandleEvent(isWindowPresented: inputState?.isWindowPresentedSnapshot == true),
+            guard Self.shouldHandleEvent(
+                isWindowPresented: inputState?.isWindowPresentedSnapshot == true,
+                isOpenAnimationActive: inputState?.isOpenAnimationActiveSnapshot == true
+            ),
                   ownsHistoryInput() else {
                 setCommandShortcutOverlayVisible(false)
                 return Unmanaged.passUnretained(event)
@@ -348,6 +360,12 @@ final class HistoryKeyboardEventTap {
                 stateSnapshot: inputState?.isHistoryTextInputActiveSnapshot == true,
                 appTextFirstResponderActive: firstResponderActivity.isTextActive
             )
+            // IME 组合态或搜索联想下拉菜单可见时，放行导航/确认/取消按键给输入框与输入法，避免被主窗口抢走。
+            if isTextInputActive,
+               (firstResponderActivity.isTextComposing || inputState?.isSearchTokenSuggestionMenuVisibleSnapshot == true),
+               Self.isNavigationOrCommitKeyForInputOverlay(keyCode: keyCode, flags: event.flags) {
+                return Unmanaged.passUnretained(event)
+            }
             let isPreviewActive = inputState?.isPreviewActiveSnapshot == true
             guard let action = Self.action(
                 for: event,
@@ -490,6 +508,19 @@ final class HistoryKeyboardEventTap {
         }
     }
 
+    private static func isNavigationOrCommitKeyForInputOverlay(keyCode: UInt16, flags: CGEventFlags) -> Bool {
+        let hasModifier = flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate)
+        guard !hasModifier else {
+            return false
+        }
+        switch keyCode {
+        case KeyCode.returnKey, KeyCode.enter, KeyCode.tab, KeyCode.upArrow, KeyCode.downArrow, KeyCode.escape:
+            return true
+        default:
+            return false
+        }
+    }
+
     private static let commaKeyCode: UInt16 = 43
 
     private func ownsHistoryInput() -> Bool {
@@ -535,6 +566,7 @@ final class HistoryKeyboardEventTap {
 
         var activity = HistoryKeyboardFirstResponderActivity(
             isTextActive: false,
+            isTextComposing: false,
             isButtonActive: false
         )
         DispatchQueue.main.sync {

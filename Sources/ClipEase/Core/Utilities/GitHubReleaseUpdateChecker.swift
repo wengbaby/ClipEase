@@ -26,8 +26,18 @@ struct GitHubReleaseUpdateChecker: AppUpdateChecking {
     private let releaseURL: URL
     private let latestReleasePageURL: URL
 
+    private static func makeDefaultSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 12
+        return URLSession(configuration: configuration)
+    }
+
     init(
-        session: URLSession = .shared,
+        session: URLSession = GitHubReleaseUpdateChecker.makeDefaultSession(),
         releaseURL: URL = URL(string: "https://api.github.com/repos/wengbaby/ClipEase/releases/latest")!,
         latestReleasePageURL: URL = URL(string: "https://github.com/wengbaby/ClipEase/releases/latest")!
     ) {
@@ -59,11 +69,11 @@ struct GitHubReleaseUpdateChecker: AppUpdateChecking {
         }
     }
 
-    private static let allowedUpdateHosts: Set<String> = [
-        "github.com",
+    private static let allowedAssetHosts: Set<String> = [
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com"
     ]
+    private static let allowedRepositoryPathPrefix = "/wengbaby/clipease/"
 
     static func isAllowedUpdateURL(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https",
@@ -71,7 +81,10 @@ struct GitHubReleaseUpdateChecker: AppUpdateChecking {
               !host.isEmpty else {
             return false
         }
-        return allowedUpdateHosts.contains { allowedHost in
+        if host == "github.com" {
+            return url.path.lowercased().hasPrefix(allowedRepositoryPathPrefix)
+        }
+        return allowedAssetHosts.contains { allowedHost in
             host == allowedHost || host.hasSuffix(".\(allowedHost)")
         }
     }
@@ -156,6 +169,7 @@ struct GitHubReleaseUpdateChecker: AppUpdateChecking {
 
     private func checkLatestReleasePage(currentVersion: String) async throws -> AppUpdateCheckResult {
         var request = URLRequest(url: latestReleasePageURL, timeoutInterval: 8)
+        request.httpMethod = "HEAD"
         request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
         request.setValue("ClipEase/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 

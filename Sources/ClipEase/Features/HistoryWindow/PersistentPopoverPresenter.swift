@@ -152,13 +152,17 @@ struct PersistentPopoverPresenter<Content: View>: NSViewRepresentable {
             }
 
             prepareContentSize(for: popover)
+            popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             popover.show(
                 relativeTo: anchorView.bounds,
                 of: anchorView,
                 preferredEdge: nsRectEdge(for: arrowEdge)
             )
-            scheduleReposition()
+            lastAnchoredBounds = anchorView.bounds
+            scheduleRepositionIfNeeded()
         }
+
+        private var lastAnchoredBounds: NSRect = .zero
 
         func reposition() {
             guard isPresented,
@@ -169,7 +173,16 @@ struct PersistentPopoverPresenter<Content: View>: NSViewRepresentable {
                 return
             }
 
-            prepareContentSize(for: popover)
+            let sizeChanged = prepareContentSize(for: popover)
+            let boundsChanged = Self.shouldReposition(
+                previousBounds: lastAnchoredBounds,
+                currentBounds: anchorView.bounds,
+                sizeChanged: sizeChanged
+            )
+            guard boundsChanged else {
+                return
+            }
+            lastAnchoredBounds = anchorView.bounds
             popover.show(
                 relativeTo: anchorView.bounds,
                 of: anchorView,
@@ -177,11 +190,23 @@ struct PersistentPopoverPresenter<Content: View>: NSViewRepresentable {
             )
         }
 
-        private func scheduleReposition() {
-            DispatchQueue.main.async { [weak self] in
-                self?.reposition()
+        static func shouldReposition(
+            previousBounds: NSRect,
+            currentBounds: NSRect,
+            sizeChanged: Bool,
+            tolerance: CGFloat = 1
+        ) -> Bool {
+            if sizeChanged {
+                return true
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            return abs(previousBounds.origin.x - currentBounds.origin.x) > tolerance
+                || abs(previousBounds.origin.y - currentBounds.origin.y) > tolerance
+                || abs(previousBounds.size.width - currentBounds.size.width) > tolerance
+                || abs(previousBounds.size.height - currentBounds.size.height) > tolerance
+        }
+
+        private func scheduleRepositionIfNeeded() {
+            DispatchQueue.main.async { [weak self] in
                 self?.reposition()
             }
         }
@@ -216,24 +241,30 @@ struct PersistentPopoverPresenter<Content: View>: NSViewRepresentable {
         private func makePopover(hostingController: NSHostingController<Content>) -> NSPopover {
             let popover = NSPopover()
             popover.behavior = .applicationDefined
-            popover.animates = true
+            popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             popover.contentViewController = hostingController
             popover.delegate = self
             return popover
         }
 
-        private func prepareContentSize(for popover: NSPopover) {
+        @discardableResult
+        private func prepareContentSize(for popover: NSPopover) -> Bool {
             guard let hostingController = popover.contentViewController as? NSHostingController<Content> else {
-                return
+                return false
             }
 
             hostingController.view.layoutSubtreeIfNeeded()
             let measuredSize = hostingController.view.fittingSize
             guard PersistentPopoverContentSizePolicy.shouldApply(measuredSize) else {
-                return
+                return false
             }
 
-            popover.contentSize = measuredSize
+            let changed = abs(popover.contentSize.width - measuredSize.width) > 1
+                || abs(popover.contentSize.height - measuredSize.height) > 1
+            if changed {
+                popover.contentSize = measuredSize
+            }
+            return changed
         }
 
         private func nsRectEdge(for edge: Edge) -> NSRectEdge {

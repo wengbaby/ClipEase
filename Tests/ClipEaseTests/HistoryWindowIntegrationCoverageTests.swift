@@ -345,66 +345,186 @@ import Testing
 }
 
 @MainActor
-@Test func historyWindowRendersFilterTokenRail() {
-    var criteria = HistorySearchCriteria()
-    criteria.types.insert(.text)
-    let tokens = HistorySearchToken.tokens(criteria: criteria, groups: [])
-    let rail = HistorySearchTokenRail(
-        tokens: tokens,
-        selectedTokenKind: .type(.text),
-        isEnabled: false
-    ) { token in
-        Text(token.title).frame(height: 24)
-    }
-    let hostingView = NSHostingView(rootView: rail)
-    hostingView.frame = CGRect(x: 0, y: 0, width: 320, height: 34)
+@Test func historyWindowRendersInlineTokenSuggestionContent() {
+    let items = [
+        SearchTokenSuggestionItem(
+            kind: .type(.text),
+            title: "文字",
+            category: .type,
+            iconName: "text.alignleft",
+            iconFileName: nil,
+            score: 100
+        )
+    ]
+    let content = SearchTokenSuggestionPopoverContent(
+        items: items,
+        highlightedIndex: 0,
+        onHover: { _ in },
+        onSelect: { _ in }
+    )
+    let hostingView = NSHostingView(rootView: content)
+    hostingView.frame = CGRect(x: 0, y: 0, width: 220, height: 80)
     hostingView.layoutSubtreeIfNeeded()
 
     #expect(hostingView.fittingSize.width > 0)
-    #expect(hostingView.fittingSize.height >= 34)
+    #expect(hostingView.fittingSize.height >= SearchTokenSuggestionPanelLayoutPolicy.panelHeight(itemCount: 1))
 }
 
 @MainActor
-@Test func historyWindowTokenRailTracksInsertedAndSelectedTokens() async throws {
-    let state = HistorySearchTokenRailTestState()
-    let hostingView = NSHostingView(rootView: HistorySearchTokenRailTestView(state: state))
-    hostingView.frame = CGRect(x: 0, y: 0, width: 180, height: 34)
-    hostingView.layoutSubtreeIfNeeded()
+@Test func historyWindowInlineSearchScrollViewCentersAndTracksTokens() {
+    let scrollView = SearchTextField.InlineSearchScrollView()
+    scrollView.frame = CGRect(x: 0, y: 0, width: 240, height: 30)
+    scrollView.layoutSubtreeIfNeeded()
+    scrollView.updateVerticalCentering()
 
-    var criteria = HistorySearchCriteria()
-    criteria.types.insert(.text)
-    criteria.dateRanges.insert(.today)
-    let tokens = HistorySearchToken.tokens(criteria: criteria, groups: [])
-    state.tokens = tokens
-    try await Task.sleep(nanoseconds: 30_000_000)
-
-    state.selectedTokenKind = .date(.today)
-    try await Task.sleep(nanoseconds: 30_000_000)
-    hostingView.layoutSubtreeIfNeeded()
-
-    #expect(state.tokens.count == 2)
-    #expect(state.selectedTokenKind == .date(.today))
-    #expect(hostingView.fittingSize.width > 0)
+    #expect(scrollView.inlineTextView.frame.height >= 24)
+    #expect(scrollView.inlineTextView.textContainerInset.height >= 0)
 }
 
 @MainActor
-private final class HistorySearchTokenRailTestState: ObservableObject {
-    @Published var tokens: [HistorySearchToken] = []
-    @Published var selectedTokenKind: HistorySearchTokenKind?
-}
+@Test func historyWindowControllerOpensExistingFilePreviewAndBlocksUnsafeLinkPreview() throws {
+    let suiteName = "HistoryWindowOpenPreviewTests-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
 
-private struct HistorySearchTokenRailTestView: View {
-    @ObservedObject var state: HistorySearchTokenRailTestState
+    let store = ClipboardHistoryStore(
+        persistence: ClipboardHistoryPersistence(
+            repository: ClipboardPayloadStagingEmptyRepository()
+        ),
+        userDefaults: defaults
+    )
+    let permission = AccessibilityPermissionState { _ in true }
+    let recording = RecordingController(userDefaults: defaults)
+    let pasteExecutor = PasteExecutor(
+        store: store,
+        permissionState: permission,
+        pasteboard: NSPasteboard(name: .init("HistoryOpenPreview-\(UUID().uuidString)"))
+    )
+    let menu = AppMenuController(
+        historyStore: store,
+        recordingController: recording,
+        loginItemController: LoginItemController(),
+        ignoredAppSettings: IgnoredAppSettings(userDefaults: defaults),
+        globalShortcutSettings: GlobalShortcutSettings(userDefaults: defaults),
+        accessibilityPermissionState: permission,
+        pasteExecutor: pasteExecutor
+    )
+    let controller = HistoryWindowController(
+        store: store,
+        pasteExecutor: pasteExecutor,
+        accessibilityPermissionState: permission,
+        recordingController: recording,
+        appMenuController: menu,
+        keyboardEventTapBackend: HistoryWindowIntegrationKeyboardBackend(),
+        setOCRInteractiveThrottleActive: { _ in },
+        appearanceSettings: AppearanceSettings(userDefaults: defaults)
+    )
+    defer { controller.shutdown() }
 
-    var body: some View {
-        HistorySearchTokenRail(
-            tokens: state.tokens,
-            selectedTokenKind: state.selectedTokenKind,
-            isEnabled: false
-        ) { token in
-            Text(token.title).frame(height: 24)
-        }
+    let tempFile = FileManager.default.temporaryDirectory
+        .appendingPathComponent("clipease-preview-open-\(UUID().uuidString).txt")
+    try Data("preview".utf8).write(to: tempFile)
+    defer { try? FileManager.default.removeItem(at: tempFile) }
+
+    let fileRef = ClipboardFileReference(itemID: UUID(), orderIndex: 0, path: tempFile.path, displayName: tempFile.lastPathComponent)
+    let existingFileItem = ClipboardItem(
+        id: fileRef.itemID,
+        type: .file,
+        text: tempFile.path,
+        url: nil,
+        linkTitle: nil,
+        linkSubtitle: nil,
+        imageFileName: nil,
+        imageWidth: nil,
+        imageHeight: nil,
+        imageHash: nil,
+        richTextFileName: nil,
+        fileReferences: [fileRef],
+        createdAt: Date(),
+        sourceAppName: SourceAppInfo.clipease.name,
+        sourceBundleID: SourceAppInfo.clipease.bundleID,
+        iconName: "doc",
+        iconFileName: nil,
+        headerColorHex: "#0A84FF",
+        isPinned: false,
+        pinnedAt: nil,
+        groupID: nil,
+        groupedAt: nil
+    )
+
+    var openedURLs: [URL] = []
+    controller.openPreviewItem(existingFileItem) { url in
+        openedURLs.append(url)
+        return true
     }
+    #expect(openedURLs == [tempFile.standardizedFileURL])
+
+    let missingRef = ClipboardFileReference(
+        itemID: UUID(),
+        orderIndex: 0,
+        path: "/tmp/clipease-missing-\(UUID().uuidString).txt",
+        displayName: "missing.txt"
+    )
+    let missingFileItem = ClipboardItem(
+        id: missingRef.itemID,
+        type: .file,
+        text: missingRef.path,
+        url: nil,
+        linkTitle: nil,
+        linkSubtitle: nil,
+        imageFileName: nil,
+        imageWidth: nil,
+        imageHeight: nil,
+        imageHash: nil,
+        richTextFileName: nil,
+        fileReferences: [missingRef],
+        createdAt: Date(),
+        sourceAppName: SourceAppInfo.clipease.name,
+        sourceBundleID: SourceAppInfo.clipease.bundleID,
+        iconName: "doc",
+        iconFileName: nil,
+        headerColorHex: "#0A84FF",
+        isPinned: false,
+        pinnedAt: nil,
+        groupID: nil,
+        groupedAt: nil
+    )
+    openedURLs.removeAll()
+    controller.openPreviewItem(missingFileItem) { url in
+        openedURLs.append(url)
+        return true
+    }
+    #expect(openedURLs.isEmpty)
+
+    let unsafeLinkItem = ClipboardItem(
+        id: UUID(),
+        type: .link,
+        text: "file:///etc/passwd",
+        url: URL(string: "file:///etc/passwd"),
+        linkTitle: nil,
+        linkSubtitle: nil,
+        imageFileName: nil,
+        imageWidth: nil,
+        imageHeight: nil,
+        imageHash: nil,
+        richTextFileName: nil,
+        fileReferences: [],
+        createdAt: Date(),
+        sourceAppName: SourceAppInfo.clipease.name,
+        sourceBundleID: SourceAppInfo.clipease.bundleID,
+        iconName: "link",
+        iconFileName: nil,
+        headerColorHex: "#0A84FF",
+        isPinned: false,
+        pinnedAt: nil,
+        groupID: nil,
+        groupedAt: nil
+    )
+    controller.openPreviewItem(unsafeLinkItem) { url in
+        openedURLs.append(url)
+        return true
+    }
+    #expect(openedURLs.isEmpty)
 }
 
 private final class HistoryWindowIntegrationKeyboardBackend: HistoryKeyboardEventTapBackend {

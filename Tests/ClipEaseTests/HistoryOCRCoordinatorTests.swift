@@ -120,3 +120,70 @@ import Testing
     #expect(capturedOutcome == .skipped(.unsupportedItem))
     #expect(capturedStatus == .failed)
 }
+
+@Test @MainActor func ocrCoordinatorRunsTwoRecognizersConcurrentlyWithinIdleLimit() async {
+    let barrier = DualOCRStartBarrier()
+    let limiter = ClipboardOCRConcurrencyLimiter(idleLimit: 2, interactiveLimit: 1)
+    let coordinator = HistoryOCRCoordinator(
+        limiter: limiter,
+        imageRecognizer: { _ in
+            await barrier.arriveAndWaitForPeer()
+            return ClipboardOCRMatch(
+                text: "ok",
+                emails: [],
+                phoneNumbers: [],
+                urls: [],
+                textRegions: []
+            )
+        },
+        itemTimeoutNanoseconds: 2_000_000_000
+    )
+
+    let first = ClipboardItem.image(fileName: "a.png", width: 1, height: 1, hash: "a", sourceApp: .clipease)
+    let second = ClipboardItem.image(fileName: "b.png", width: 1, height: 1, hash: "b", sourceApp: .clipease)
+    var completedIDs = Set<ClipboardItem.ID>()
+
+    coordinator.enqueue(
+        item: first,
+        sourceURL: URL(fileURLWithPath: "/tmp/a.png"),
+        setProcessing: { _ in },
+        applyResult: { _, status, id in
+            if status == .completed { completedIDs.insert(id) }
+        }
+    )
+    coordinator.enqueue(
+        item: second,
+        sourceURL: URL(fileURLWithPath: "/tmp/b.png"),
+        setProcessing: { _ in },
+        applyResult: { _, status, id in
+            if status == .completed { completedIDs.insert(id) }
+        }
+    )
+
+    for _ in 0..<200 where completedIDs.count < 2 {
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+
+    #expect(await barrier.didBothArrive)
+    #expect(completedIDs == Set([first.id, second.id]))
+}
+
+private actor DualOCRStartBarrier {
+    private var arrivedCount = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var didBothArrive = false
+
+    func arriveAndWaitForPeer() async {
+        arrivedCount += 1
+        if arrivedCount >= 2 {
+            didBothArrive = true
+            let current = waiters
+            waiters.removeAll()
+            current.forEach { $0.resume() }
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+}

@@ -171,10 +171,6 @@ extension HistoryWindowView {
                     }
                     .frame(minWidth: widthPlan.trackWidth, alignment: .center)
                     .padding(.vertical, 1)
-                    .animation(
-                        .easeInOut(duration: glassEnvironment.reduceMotion ? 0.12 : 0.22),
-                        value: searchUIState.shouldShowField
-                    )
                 }
                 .background(HorizontalScrollWheelRedirector(
                     scope: .auxiliaryRail,
@@ -185,7 +181,12 @@ extension HistoryWindowView {
                         return
                     }
 
-                    withAnimation(.easeOut(duration: 0.18)) {
+                    let scrollDuration = motionSpec.groupTrackScrollDuration
+                    if scrollDuration > 0 {
+                        withAnimation(.easeOut(duration: scrollDuration)) {
+                            scrollProxy.scrollTo(scrollID, anchor: .trailing)
+                        }
+                    } else {
                         scrollProxy.scrollTo(scrollID, anchor: .trailing)
                     }
                     groupUIState.pendingGroupTrackScrollID = nil
@@ -252,11 +253,13 @@ extension HistoryWindowView {
         if !isSearchControlExpanded {
             newGroupButton
                 .id("new-group")
+                .transition(motionSpec.allowsSpatialMotion ? .opacity.combined(with: .scale(scale: 0.92)) : .opacity)
         }
 
         if isSearchControlExpanded || isSearchActive {
             resultCountBadge
                 .id("result-count")
+                .transition(motionSpec.allowsSpatialMotion ? .opacity.combined(with: .scale(scale: 0.92)) : .opacity)
         }
     }
 }

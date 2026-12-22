@@ -149,8 +149,8 @@ import Testing
     #expect(!HistoryWindowLifecycleScheduler.shouldPublishVisibleStateForLaunchPreload())
 }
 
-@Test func lifecycleSchedulerDefersMakeKeyUntilAnimatedOpenCompletes() {
-    #expect(!HistoryWindowLifecycleScheduler.shouldMakeKeyBeforeAnimation(
+@Test func lifecycleSchedulerMakesKeyBeforeAnimatedOpenStarts() {
+    #expect(HistoryWindowLifecycleScheduler.shouldMakeKeyBeforeAnimation(
         shouldAnimate: true
     ))
     #expect(HistoryWindowLifecycleScheduler.shouldMakeKeyBeforeAnimation(
@@ -232,9 +232,6 @@ import Testing
         usesContentLayerAnimation: false
     ))
     #expect(!HistoryWindowLifecycleScheduler.shouldPublishVisibleStateForLaunchPreload())
-    #expect(!HistoryWindowLifecycleScheduler.shouldStartKeyboardEventTapBeforeOrdering(
-        shouldAnimate: true
-    ))
 }
 
 @Test func lifecycleSchedulerRepairsHiddenPanelTargetFrameAfterContentLayerClose() {
@@ -255,7 +252,7 @@ import Testing
     ))
 }
 
-@Test func lifecycleSchedulerClosesAnyOrderedPanelBeforeOpeningAgain() {
+@Test func lifecycleSchedulerClosesAnyOrderedPanelBeforeOpeningAgainUnlessClosing() {
     #expect(HistoryWindowLifecycleScheduler.shouldCloseOnToggle(
         isPanelOrdered: true,
         isWindowVisible: false
@@ -263,6 +260,11 @@ import Testing
     #expect(HistoryWindowLifecycleScheduler.shouldCloseOnToggle(
         isPanelOrdered: true,
         isWindowVisible: true
+    ))
+    #expect(!HistoryWindowLifecycleScheduler.shouldCloseOnToggle(
+        isPanelOrdered: true,
+        isWindowVisible: true,
+        isClosing: true
     ))
     #expect(!HistoryWindowLifecycleScheduler.shouldOrderPanelBeforeOpen(
         isPanelOrdered: true,
@@ -320,23 +322,23 @@ import Testing
     ))
 }
 
-@Test func lifecycleSchedulerDefersKeyboardTapStartUntilFinishShowing() {
-    #expect(!HistoryWindowLifecycleScheduler.shouldStartKeyboardEventTapBeforeOrdering(
+@Test func lifecycleSchedulerStartsKeyboardTapBeforeOrderingForImmediateInput() {
+    #expect(HistoryWindowLifecycleScheduler.shouldStartKeyboardEventTapBeforeOrdering(
         shouldAnimate: true
     ))
-    #expect(!HistoryWindowLifecycleScheduler.shouldStartKeyboardEventTapBeforeOrdering(
+    #expect(HistoryWindowLifecycleScheduler.shouldStartKeyboardEventTapBeforeOrdering(
         shouldAnimate: false
     ))
 }
 
-@Test func lifecycleSchedulerMovesAnimatedKeyboardTapStartToPresentationRecovery() {
+@Test func lifecycleSchedulerAvoidsRedundantAnimatedKeyboardTapStartInPresentationRecovery() {
     #expect(!HistoryWindowLifecycleScheduler.shouldStartKeyboardEventTapWhenFinishingShow(
         shouldAnimate: true
     ))
     #expect(HistoryWindowLifecycleScheduler.shouldStartKeyboardEventTapWhenFinishingShow(
         shouldAnimate: false
     ))
-    #expect(HistoryWindowLifecycleScheduler.shouldStartKeyboardEventTapDuringPresentationRecovery(
+    #expect(!HistoryWindowLifecycleScheduler.shouldStartKeyboardEventTapDuringPresentationRecovery(
         shouldAnimate: true
     ))
     #expect(!HistoryWindowLifecycleScheduler.shouldStartKeyboardEventTapDuringPresentationRecovery(

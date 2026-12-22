@@ -13,6 +13,8 @@ struct HistoryCardView: View, Equatable {
     let visualState: HistoryCardVisualState
     let groupIconName: String?
     let groupColorHex: String?
+    var motionSpec: HistoryMotionSpec = .resolve(style: .springGlass, reduceMotion: false)
+    var suppressesMicroTransitions: Bool = false
     let onClick: () -> Void
     let onDoubleClick: () -> Void
     let onPreview: () -> Void
@@ -34,7 +36,9 @@ struct HistoryCardView: View, Equatable {
             lhs.isSelected == rhs.isSelected &&
             lhs.visualState == rhs.visualState &&
             lhs.groupIconName == rhs.groupIconName &&
-            lhs.groupColorHex == rhs.groupColorHex
+            lhs.groupColorHex == rhs.groupColorHex &&
+            lhs.motionSpec == rhs.motionSpec &&
+            lhs.suppressesMicroTransitions == rhs.suppressesMicroTransitions
     }
 
     var body: some View {
@@ -84,6 +88,10 @@ struct HistoryCardView: View, Equatable {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .background(AdaptiveGlassCardSurface(visualState: visualState))
         .shadow(color: cardShadowColor, radius: cardShadowRadius, y: cardShadowRadius > 0 ? 4 : 0)
+        .animation(
+            suppressesMicroTransitions ? nil : .easeOut(duration: motionSpec.cardFocusTransitionDuration),
+            value: isHovered
+        )
         .overlay(alignment: .bottomTrailing) {
             if let shortcutNumber {
                 Text("\(shortcutNumber)")
@@ -93,7 +101,12 @@ struct HistoryCardView: View, Equatable {
                     .background(Color.black.opacity(0.62))
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .padding(10)
+                    .scaleEffect(isShortcutOverlayVisible ? 1 : motionSpec.cardShortcutBadgeHiddenScale)
                     .opacity(isShortcutOverlayVisible ? 1 : 0)
+                    .animation(
+                        suppressesMicroTransitions ? nil : .easeOut(duration: motionSpec.cardShortcutBadgeDuration),
+                        value: isShortcutOverlayVisible
+                    )
             }
         }
         .accessibilityHidden(true)
@@ -1749,19 +1762,45 @@ private final class CardDragPreviewWindowController {
         }
 
         lastInsideSourceCard = isInsideSourceCard
+        let resizeDuration = HistoryMotionSpec.current.dragPreviewResizeDuration
+        guard resizeDuration > 0 else {
+            panel.setFrame(nextFrame, display: false)
+            return
+        }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.08
+            context.duration = resizeDuration
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().setFrame(nextFrame, display: false)
         }
     }
 
     func finish() {
-        panel?.orderOut(nil)
-        panel = nil
-        imageView = nil
-        currentImageSize = .zero
-        lastInsideSourceCard = nil
+        guard let panel else {
+            imageView = nil
+            currentImageSize = .zero
+            lastInsideSourceCard = nil
+            return
+        }
+        let dismissDuration = HistoryMotionSpec.current.dragPreviewDismissDuration
+        self.panel = nil
+        self.imageView = nil
+        self.currentImageSize = .zero
+        self.lastInsideSourceCard = nil
+
+        guard dismissDuration > 0, panel.isVisible else {
+            panel.orderOut(nil)
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = dismissDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 0
+        } completionHandler: { [weak panel] in
+            MainActor.assumeIsolated {
+                panel?.orderOut(nil)
+                panel?.alphaValue = 1
+            }
+        }
     }
 
     private func frame(mouseScreenLocation: NSPoint, isInsideSourceCard: Bool) -> NSRect {

@@ -59,6 +59,7 @@ struct GlobalShortcut: Equatable {
 @MainActor
 final class GlobalShortcutSettings: ObservableObject {
     @Published private(set) var shortcut: GlobalShortcut
+    @Published private(set) var registrationFailureReason: String?
 
     static let defaultShortcut = GlobalShortcut(
         keyCode: KeyCode.v,
@@ -100,6 +101,10 @@ final class GlobalShortcutSettings: ObservableObject {
     func resetToDefault() {
         shortcut = Self.defaultShortcut
         save()
+    }
+
+    func setRegistrationFailureReason(_ reason: String?) {
+        registrationFailureReason = reason
     }
 
     private func save() {

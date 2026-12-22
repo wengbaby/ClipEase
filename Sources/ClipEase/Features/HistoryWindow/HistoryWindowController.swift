@@ -47,9 +47,15 @@ private final class SystemHistoryWindowEventMonitorBackend: HistoryWindowEventMo
 
 @MainActor
 final class HistoryWindowController: NSObject, NSWindowDelegate {
+    enum PresentationPhase: Equatable, Sendable {
+        case hidden
+        case opening
+        case presented
+        case closing
+    }
+
     private let panelHeight: CGFloat = HistoryWindowPanelMetrics.height
     private let panelAnimationDistance: CGFloat = HistoryWindowPanelMetrics.animationDistance
-    private let panelAnimationDuration: TimeInterval = 0.22
     nonisolated(unsafe) private var accessibilityDisplayOptionsObserver: NSObjectProtocol?
     private let store: ClipboardHistoryStore
     private let pasteExecutor: PasteExecutor
@@ -73,12 +79,20 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
     private var hostingView: HistoryWindowHostingView<HistoryWindowView>?
     nonisolated(unsafe) private var outsideClickMonitor: Any?
     nonisolated(unsafe) private var localOutsideClickMonitor: Any?
-    private var isClosing = false
+    private(set) var presentationPhase: PresentationPhase = .hidden
+    private var isClosing: Bool { presentationPhase == .closing }
     private weak var previousFrontmostApplication: NSRunningApplication?
     private var lastKnownPanelFrame: NSRect?
     private var presentationRecoveryTask: Task<Void, Never>?
     private var contentLayerAnimationGeneration: UInt64 = 0
     private var isShutDown = false
+
+    private var currentMotionSpec: HistoryMotionSpec {
+        HistoryMotionSpec.resolve(
+            style: appearanceSettings.motionStyle,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        )
+    }
 
     init(
         store: ClipboardHistoryStore,
@@ -167,7 +181,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         }
         setHistoryContentRasterization(false, for: panel)
         setOCRInteractiveThrottleActive(false)
-        isClosing = false
+        presentationPhase = .hidden
     }
 
     func preloadHistoryDataAfterLaunch() {
@@ -220,7 +234,8 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         if let panel,
            HistoryWindowLifecycleScheduler.shouldCloseOnToggle(
                isPanelOrdered: panel.isVisible,
-               isWindowVisible: inputState.isWindowVisibleSnapshot
+               isWindowVisible: inputState.isWindowVisibleSnapshot,
+               isClosing: presentationPhase == .closing
            ) {
             close()
             return
@@ -256,15 +271,30 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         presentationRecoveryTask = nil
         let panel = panel ?? makePanel()
         self.panel = panel
+        let wasClosing = presentationPhase == .closing
+        let wasOpening = presentationPhase == .opening
+        let wasVisible = panel.isVisible && !wasClosing
+        let shouldAnimate = !wasVisible || wasClosing
+        let spec = currentMotionSpec
+        let interruptedStartY: CGFloat? = (wasClosing || wasOpening)
+            ? panel.contentView?.layer.map(HistoryMotionLayerAnimator.currentTranslationY(of:))
+            : nil
+        let interruptedStartOpacity: Float? = (wasClosing || wasOpening)
+            ? panel.contentView?.layer.map(HistoryMotionLayerAnimator.currentOpacity(of:))
+            : nil
+        let interruptedContentY: CGFloat? = (wasClosing || wasOpening)
+            ? hostingView?.layer.map(HistoryMotionLayerAnimator.currentTranslationY(of:))
+            : nil
+
         setHistoryContentRasterization(false, for: panel)
-        resetHistoryContentLayerAnimationState(for: panel)
-        isClosing = false
+        if !wasClosing && !wasOpening {
+            resetHistoryContentLayerAnimationState(for: panel)
+        }
+        presentationPhase = shouldAnimate ? .opening : .presented
         let targetFrame = frameForPanel()
         lastKnownPanelFrame = targetFrame
         GlobalStatusToastController.shared.updateHistoryWindowFrame(targetFrame, screen: panel.screen ?? NSScreen.clipeaseScreenContainingMouse ?? NSScreen.main)
         appMenuController.setStatusToastAnchorWindow(panel)
-        let wasVisible = panel.isVisible
-        let shouldAnimate = !wasVisible
         let latestFocusRequest = store.latestItemFocusRequest
         let hasPendingFocus = latestFocusRequest != nil
         let hasPresentationPlan = latestFocusRequest != nil
@@ -310,9 +340,14 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
             renderState.prepareForShow(itemCount: store.items.count)
             if shouldUseContentLayerAnimation {
                 applyTargetFrameIfNeeded(to: panel, targetFrame: targetFrame)
+                let initialTranslationY: CGFloat = spec.panelUsesSlideTranslation
+                    ? (interruptedStartY ?? -panelAnimationDistance)
+                    : 0
+                let initialOpacity: Float = interruptedStartOpacity ?? spec.panelOpenInitialOpacity
                 prepareHistoryContentLayerForAnimatedOrdering(
                     panel,
-                    initialTranslationY: -panelAnimationDistance
+                    initialTranslationY: initialTranslationY,
+                    initialOpacity: initialOpacity
                 )
             } else {
                 applyHiddenFrameIfNeeded(to: panel, targetFrame: targetFrame)
@@ -338,6 +373,11 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         if HistoryWindowLifecycleScheduler.shouldMakeKeyBeforeAnimation(shouldAnimate: shouldAnimate) {
             panel.makeKey()
         }
+        if panel.firstResponder is NSTextView {
+            panel.makeFirstResponder(nil)
+        }
+        inputState.requestImmediateCardFocusOnShow()
+        installOutsideClickMonitor()
         HistoryWindowLifecycleDiagnostics.record(
             .openOrdered,
             itemCount: store.items.count,
@@ -372,6 +412,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
             } else {
                 self.setHistoryContentRasterization(false, for: panel)
             }
+            self.presentationPhase = .presented
             panel.hasShadow = false
             panel.makeKey()
             self.renderState.mark("open-animation-complete")
@@ -394,11 +435,16 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         if shouldUseContentLayerAnimation {
             contentLayerAnimationGeneration &+= 1
             let animationGeneration = contentLayerAnimationGeneration
-            animateHistoryContentLayerTranslation(
+            let startY: CGFloat = spec.panelUsesSlideTranslation
+                ? (interruptedStartY ?? -panelAnimationDistance)
+                : 0
+            let startOpacity: Float = interruptedStartOpacity ?? spec.panelOpenInitialOpacity
+            animateHistoryContentLayerOpen(
                 panel,
-                from: -panelAnimationDistance,
-                to: 0,
-                key: "history.open.contentTranslation",
+                fromTranslationY: startY,
+                fromOpacity: startOpacity,
+                fromContentOffsetY: interruptedContentY,
+                spec: spec,
                 generation: animationGeneration
             ) { [weak panel] in
                 guard panel?.isVisible == true else {
@@ -416,8 +462,8 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
             for: panel
         )
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = panelAnimationDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            context.duration = spec.panelOpenBackdropDuration
+            context.timingFunction = spec.panelOpenBackdropCurve.timingFunction
             panel.animator().setFrame(targetFrame, display: false)
         } completionHandler: {
             Task { @MainActor [weak panel] in
@@ -433,7 +479,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         presentationRecoveryTask?.cancel()
         presentationRecoveryTask = nil
         let wasVisible = panel?.isVisible == true
-        let shouldAnimate = wasVisible && !isClosing
+        let shouldAnimate = wasVisible && presentationPhase != .closing
         inputState.setOpenAnimationActive(false)
         HistoryWindowLifecycleDiagnostics.record(
             .closeRequest,
@@ -445,14 +491,17 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         renderState.finishTrace()
         guard let panel,
               panel.isVisible,
-              !isClosing else {
-            inputState.notifyWindowWillHide()
-            keyboardEventTap.suspend()
-            removeOutsideClickMonitor()
-            closePreview()
-            panel?.orderOut(nil)
-            panel?.hasShadow = false
-            setHistoryContentRasterization(false, for: panel)
+              presentationPhase != .closing else {
+            if presentationPhase != .closing {
+                presentationPhase = .hidden
+                inputState.notifyWindowWillHide()
+                keyboardEventTap.suspend()
+                removeOutsideClickMonitor()
+                closePreview()
+                panel?.orderOut(nil)
+                panel?.hasShadow = false
+                setHistoryContentRasterization(false, for: panel)
+            }
             HistoryWindowLifecycleDiagnostics.record(
                 .closeCleanupComplete,
                 itemCount: store.items.count,
@@ -463,7 +512,11 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        isClosing = true
+        let spec = currentMotionSpec
+        let startY = panel.contentView?.layer.map(HistoryMotionLayerAnimator.currentTranslationY(of:)) ?? 0
+        let startOpacity = panel.contentView?.layer.map(HistoryMotionLayerAnimator.currentOpacity(of:)) ?? 1
+
+        presentationPhase = .closing
         inputState.requestWindowHideCleanup()
         panel.hasShadow = false
         let targetFrame = hiddenFrame(for: frameForPanel())
@@ -472,12 +525,16 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
             contentLayerAnimationGeneration &+= 1
             let animationGeneration = contentLayerAnimationGeneration
             lockHistoryContentSize(for: panel, size: panel.frame.size)
-            prepareHistoryContentLayerForAnimatedOrdering(panel)
-            animateHistoryContentLayerTranslation(
+            prepareHistoryContentLayerForAnimatedOrdering(
                 panel,
-                from: 0,
-                to: -panelAnimationDistance,
-                key: "history.close.contentTranslation",
+                initialTranslationY: spec.panelUsesSlideTranslation ? startY : 0,
+                initialOpacity: startOpacity
+            )
+            animateHistoryContentLayerClose(
+                panel,
+                fromTranslationY: spec.panelUsesSlideTranslation ? startY : 0,
+                fromOpacity: startOpacity,
+                spec: spec,
                 generation: animationGeneration
             ) { [weak self, weak panel] in
                 HistoryWindowLifecycleDiagnostics.record(
@@ -509,7 +566,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
                     }
                 }
                 self?.setOCRInteractiveThrottleActive(false)
-                self?.isClosing = false
+                self?.presentationPhase = .hidden
                 HistoryWindowLifecycleDiagnostics.record(
                     .closeCleanupComplete,
                     itemCount: self?.store.items.count,
@@ -529,8 +586,8 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
             for: panel
         )
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = panelAnimationDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            context.duration = spec.panelCloseDuration
+            context.timingFunction = spec.panelCloseCurve.timingFunction
             panel.animator().setFrame(targetFrame, display: false)
         } completionHandler: { [weak self, weak panel] in
             Task { @MainActor in
@@ -552,7 +609,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
                 panel?.hasShadow = false
                 self?.setHistoryContentRasterization(false, for: panel)
                 self?.setOCRInteractiveThrottleActive(false)
-                self?.isClosing = false
+                self?.presentationPhase = .hidden
                 HistoryWindowLifecycleDiagnostics.record(
                     .closeCleanupComplete,
                     itemCount: self?.store.items.count,
@@ -581,7 +638,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         }
         setHistoryContentRasterization(false, for: panel)
         setOCRInteractiveThrottleActive(false)
-        isClosing = false
+        presentationPhase = .hidden
     }
 
     private func finishShowingWindow(shouldAnimate: Bool) {
@@ -886,15 +943,22 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
 
     private func prepareHistoryContentLayerForAnimatedOrdering(
         _ panel: NSPanel,
-        initialTranslationY: CGFloat = 0
+        initialTranslationY: CGFloat = 0,
+        initialOpacity: Float = 1
     ) {
         let shouldApplyTransformPreparation = HistoryWindowLifecycleScheduler
             .shouldApplyContentLayerTransformPreparation(initialTranslationY: initialTranslationY)
-        if shouldApplyTransformPreparation {
+        if shouldApplyTransformPreparation || initialOpacity < 0.999 {
             panel.isOpaque = false
             panel.backgroundColor = .clear
             setHistoryContentLayerTranslation(initialTranslationY, for: panel)
-            panel.contentView?.layer?.masksToBounds = true
+            if let layer = panel.contentView?.layer {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.opacity = initialOpacity
+                layer.masksToBounds = shouldApplyTransformPreparation
+                CATransaction.commit()
+            }
         }
         setHistoryContentRasterization(
             HistoryWindowLifecycleScheduler.shouldRasterizeContentDuringWindowAnimation(
@@ -912,11 +976,12 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         renderState.mark("content-layer-prepared-before-order")
     }
 
-    private func animateHistoryContentLayerTranslation(
+    private func animateHistoryContentLayerOpen(
         _ panel: NSPanel,
-        from startTranslationY: CGFloat,
-        to endTranslationY: CGFloat,
-        key: String,
+        fromTranslationY startTranslationY: CGFloat,
+        fromOpacity startOpacity: Float,
+        fromContentOffsetY interruptedContentY: CGFloat?,
+        spec: HistoryMotionSpec,
         generation: UInt64,
         completion: @MainActor @escaping () -> Void
     ) {
@@ -925,39 +990,142 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.transform = CATransform3DMakeTranslation(0, endTranslationY, 0)
-        CATransaction.commit()
-
-        let animation = CABasicAnimation(keyPath: "transform.translation.y")
-        animation.fromValue = startTranslationY
-        animation.toValue = endTranslationY
-        animation.duration = panelAnimationDuration
-        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-
-        CATransaction.begin()
-        CATransaction.setCompletionBlock {
-            Task { @MainActor [weak self, weak panel] in
-                guard let self,
-                      let panel,
-                      self.contentLayerAnimationGeneration == generation else {
-                    return
-                }
-
-                panel.contentView?.layer?.removeAnimation(forKey: key)
-                completion()
+        let handleCompletion: @MainActor () -> Void = { [weak self, weak panel] in
+            guard let self,
+                  let panel,
+                  self.contentLayerAnimationGeneration == generation else {
+                return
             }
+            panel.contentView?.layer?.removeAnimation(forKey: "history.open.contentTranslation")
+            panel.contentView?.layer?.removeAnimation(forKey: "history.open.opacity")
+            self.hostingView?.layer?.removeAnimation(forKey: "history.open.innerSpring")
+            completion()
         }
-        layer.add(animation, forKey: key)
-        CATransaction.commit()
+
+        if !spec.panelUsesSlideTranslation {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAnimation(forKey: "history.open.contentTranslation")
+            layer.removeAnimation(forKey: "history.close.contentTranslation")
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+            HistoryMotionLayerAnimator.animateOpacity(
+                on: layer,
+                from: startOpacity,
+                to: 1,
+                duration: spec.panelOpenBackdropDuration,
+                curve: spec.panelOpenBackdropCurve,
+                key: "history.open.opacity",
+                completion: handleCompletion
+            )
+            return
+        }
+
+        // 外层底座零超调滑入，保证底边严丝合缝贴合屏幕底部不露黑缝。
+        HistoryMotionLayerAnimator.animateTranslationY(
+            on: layer,
+            from: startTranslationY,
+            to: 0,
+            duration: spec.panelOpenBackdropDuration,
+            curve: spec.panelOpenBackdropCurve,
+            key: "history.open.contentTranslation",
+            completion: handleCompletion
+        )
+        HistoryMotionLayerAnimator.animateOpacity(
+            on: layer,
+            from: startOpacity,
+            to: 1,
+            duration: spec.panelOpenOpacityDuration,
+            curve: spec.panelOpenBackdropCurve,
+            key: "history.open.opacity"
+        )
+
+        // 灵动弹性档且存在独立内层内容视图（macOS 26 原生玻璃底座）时，叠加轻量内容落位弹性。
+        if let contentSpring = spec.panelOpenContentSpring,
+           let hostingLayer = hostingView?.layer,
+           hostingLayer !== layer {
+            let contentStartY = interruptedContentY ?? spec.panelOpenContentOvershootStartY
+            HistoryMotionLayerAnimator.animateTranslationY(
+                on: hostingLayer,
+                from: contentStartY,
+                to: 0,
+                duration: contentSpring.duration,
+                curve: spec.panelOpenBackdropCurve,
+                spring: contentSpring,
+                key: "history.open.innerSpring"
+            )
+        }
+    }
+
+    private func animateHistoryContentLayerClose(
+        _ panel: NSPanel,
+        fromTranslationY startTranslationY: CGFloat,
+        fromOpacity startOpacity: Float,
+        spec: HistoryMotionSpec,
+        generation: UInt64,
+        completion: @MainActor @escaping () -> Void
+    ) {
+        guard let layer = panel.contentView?.layer else {
+            completion()
+            return
+        }
+
+        if let hostingLayer = hostingView?.layer, hostingLayer !== layer {
+            HistoryMotionLayerAnimator.resetLayer(hostingLayer)
+        }
+
+        let handleCompletion: @MainActor () -> Void = { [weak self, weak panel] in
+            guard let self,
+                  let panel,
+                  self.contentLayerAnimationGeneration == generation else {
+                return
+            }
+            panel.contentView?.layer?.removeAnimation(forKey: "history.close.contentTranslation")
+            panel.contentView?.layer?.removeAnimation(forKey: "history.close.opacity")
+            completion()
+        }
+
+        if !spec.panelUsesSlideTranslation {
+            HistoryMotionLayerAnimator.animateOpacity(
+                on: layer,
+                from: startOpacity,
+                to: 0,
+                duration: spec.panelCloseDuration,
+                curve: spec.panelCloseCurve,
+                key: "history.close.opacity",
+                completion: handleCompletion
+            )
+            return
+        }
+
+        HistoryMotionLayerAnimator.animateTranslationY(
+            on: layer,
+            from: startTranslationY,
+            to: -panelAnimationDistance,
+            duration: spec.panelCloseDuration,
+            curve: spec.panelCloseCurve,
+            key: "history.close.contentTranslation",
+            completion: handleCompletion
+        )
+        HistoryMotionLayerAnimator.animateOpacity(
+            on: layer,
+            from: startOpacity,
+            to: 0,
+            duration: spec.panelCloseDuration,
+            curve: spec.panelCloseCurve,
+            key: "history.close.opacity"
+        )
     }
 
     private func resetHistoryContentLayerAnimationState(for panel: NSPanel) {
-        panel.contentView?.layer?.removeAnimation(forKey: "history.open.contentTranslation")
-        panel.contentView?.layer?.removeAnimation(forKey: "history.close.contentTranslation")
-        setHistoryContentLayerTranslation(0, for: panel)
-        panel.contentView?.layer?.masksToBounds = false
+        if let layer = panel.contentView?.layer {
+            HistoryMotionLayerAnimator.resetLayer(layer)
+            layer.masksToBounds = false
+        }
+        if let hostingLayer = hostingView?.layer,
+           hostingLayer !== panel.contentView?.layer {
+            HistoryMotionLayerAnimator.resetLayer(hostingLayer)
+        }
         applyPanelMaterialState(to: panel)
         setHistoryContentRasterization(false, for: panel)
     }
@@ -1277,17 +1445,28 @@ final class HistoryWindowController: NSObject, NSWindowDelegate {
         previewWindowController.move(anchorScreenPoint: anchorScreenPoint, screenFrame: screenFrame)
     }
 
-    private func openPreviewItem(_ item: ClipboardItem) {
+    func openPreviewItem(
+        _ item: ClipboardItem,
+        openURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    ) {
         switch item.type {
         case .link:
-            if let url = item.url {
-                NSWorkspace.shared.open(url)
+            if let url = URLParser.safeExternalHTTPURL(from: item.url) {
+                _ = openURL(url)
+            } else {
+                showStatus(L("无法打开链接"))
             }
         case .image:
             if let url = imageURL(for: item) {
-                NSWorkspace.shared.open(url)
+                _ = openURL(url)
             }
-        case .text, .color, .file:
+        case .file:
+            guard let firstURL = existingPreviewFileURLs(for: item).first else {
+                showStatus(L("未找到文件"))
+                return
+            }
+            _ = openURL(firstURL)
+        case .text, .color:
             break
         }
     }

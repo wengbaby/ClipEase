@@ -29,6 +29,9 @@ final class HistoryCardCollectionViewController: NSViewController, NSCollectionV
     private var cachedGlassEnvironment: HistoryGlassEnvironment?
     private var cachedCardRenderPlan: HistoryGlassRenderPlan?
     private var cachedSelectedCardRenderPlan: HistoryGlassRenderPlan?
+    private var lastAppliedMutationRevision: UInt64 = 0
+    private static let maxAnimatedItemCount = 2_000
+    private static let maxAnimatedDiscreteBatchSize = 4
 
     nonisolated(unsafe) private var boundsDidChangeObserver: NSObjectProtocol?
 
@@ -134,6 +137,10 @@ final class HistoryCardCollectionViewController: NSViewController, NSCollectionV
 
         let didItemsChange = currentInput?.items != input.items
         var didIDsChange = false
+        let previousItemIDs = currentItemIDs
+        let previousIndexByID = indexByID
+        let isNewMutation = input.mutationToken.revision != lastAppliedMutationRevision
+        lastAppliedMutationRevision = input.mutationToken.revision
 
         if didItemsChange {
             let newIDs = input.items.map(\.id)
@@ -167,12 +174,40 @@ final class HistoryCardCollectionViewController: NSViewController, NSCollectionV
         currentInput = input
 
         if didIDsChange {
+            let shouldAnimateDiff = Self.shouldAnimateSnapshotDiff(
+                intent: input.mutationToken.intent,
+                isNewMutation: isNewMutation,
+                isWindowVisible: scrollView.window?.isVisible == true,
+                isOpenAnimationActive: input.isOpenAnimationActive,
+                previousIDs: previousItemIDs,
+                nextIDs: currentItemIDs,
+                visibleIndexRange: currentVisibleIndexRange(totalCount: max(previousItemIDs.count, currentItemIDs.count))
+            )
+
             var snapshot = NSDiffableDataSourceSnapshot<Int, HistoryPreviewItem.ID>()
             snapshot.appendSections([0])
             snapshot.appendItems(currentItemIDs, toSection: 0)
-            dataSource?.apply(snapshot, animatingDifferences: false)
-            collectionView.layoutSubtreeIfNeeded()
-            scrollView.layoutSubtreeIfNeeded()
+
+            if shouldAnimateDiff {
+                layout.activeMotionSpec = input.motionSpec
+                if case .discreteDelete(let removedIDs) = input.mutationToken.intent {
+                    animateDisappearingCellsIfVisible(
+                        removedIDs: removedIDs,
+                        previousIndexByID: previousIndexByID,
+                        spec: input.motionSpec
+                    )
+                }
+                NSAnimationContext.runAnimationGroup { context in
+                    context.allowsImplicitAnimation = true
+                    context.duration = input.motionSpec.cardRailReflowDuration
+                    context.timingFunction = input.motionSpec.cardRailReflowCurve.timingFunction
+                    dataSource?.apply(snapshot, animatingDifferences: true)
+                }
+            } else {
+                dataSource?.apply(snapshot, animatingDifferences: false)
+                collectionView.layoutSubtreeIfNeeded()
+                scrollView.layoutSubtreeIfNeeded()
+            }
         }
 
         if needsScrollCoordinatorBind {
@@ -203,6 +238,96 @@ final class HistoryCardCollectionViewController: NSViewController, NSCollectionV
         }
 
         reportVisibleRangeIfNeeded()
+    }
+
+    static func shouldAnimateSnapshotDiff(
+        intent: HistoryCardRailMutationIntent,
+        isNewMutation: Bool,
+        isWindowVisible: Bool,
+        isOpenAnimationActive: Bool,
+        previousIDs: [HistoryPreviewItem.ID],
+        nextIDs: [HistoryPreviewItem.ID],
+        visibleIndexRange: Range<Int>?
+    ) -> Bool {
+        guard isNewMutation,
+              intent != .instantBatch,
+              isWindowVisible,
+              !isOpenAnimationActive,
+              !previousIDs.isEmpty,
+              previousIDs.count <= maxAnimatedItemCount,
+              nextIDs.count <= maxAnimatedItemCount else {
+            return false
+        }
+
+        let affectedIDs = intent.affectedIDs
+        guard !affectedIDs.isEmpty,
+              affectedIDs.count <= maxAnimatedDiscreteBatchSize else {
+            return false
+        }
+
+        guard let visibleIndexRange else {
+            return true
+        }
+
+        let bufferedLower = max(0, visibleIndexRange.lowerBound - 2)
+        let bufferedUpper = visibleIndexRange.upperBound + 2
+        let bufferedRange = bufferedLower..<bufferedUpper
+
+        for id in affectedIDs {
+            if let oldIndex = previousIDs.firstIndex(of: id), bufferedRange.contains(oldIndex) {
+                return true
+            }
+            if let newIndex = nextIDs.firstIndex(of: id), bufferedRange.contains(newIndex) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func currentVisibleIndexRange(totalCount: Int) -> Range<Int>? {
+        guard totalCount > 0 else {
+            return nil
+        }
+        let visibleBounds = scrollView.contentView.bounds
+        guard visibleBounds.width > 1 else {
+            return 0..<min(totalCount, 8)
+        }
+        let stride = HistoryWindowPanelMetrics.itemStride
+        let leadingInset = layout.sectionInset.left
+        let minIndex = max(0, min(totalCount - 1, Int(floor((visibleBounds.minX - leadingInset) / stride))))
+        let maxIndex = max(minIndex, min(totalCount - 1, Int(ceil((visibleBounds.maxX - leadingInset) / stride))))
+        return minIndex..<(maxIndex + 1)
+    }
+
+    private func animateDisappearingCellsIfVisible(
+        removedIDs: Set<HistoryPreviewItem.ID>,
+        previousIndexByID: [HistoryPreviewItem.ID: Int],
+        spec: HistoryMotionSpec
+    ) {
+        guard spec.allowsSpatialMotion, spec.cardDeleteScale < 0.999 else {
+            return
+        }
+        for id in removedIDs {
+            guard let oldIndex = previousIndexByID[id],
+                  let cell = collectionView.item(at: IndexPath(item: oldIndex, section: 0)),
+                  let layer = cell.view.layer else {
+                continue
+            }
+            HistoryMotionLayerAnimator.setAnchorPoint(CGPoint(x: 0.5, y: 0.5), on: layer)
+            HistoryMotionLayerAnimator.animateTransformAndOpacity(
+                on: layer,
+                fromTransform: HistoryMotionLayerAnimator.currentTransform(of: layer),
+                toTransform: HistoryMotionLayerAnimator.makeTransform(
+                    scale: spec.cardDeleteScale,
+                    translateY: spec.cardDeleteLiftY
+                ),
+                fromOpacity: HistoryMotionLayerAnimator.currentOpacity(of: layer),
+                toOpacity: 0,
+                duration: spec.cardDeleteItemDuration,
+                curve: .standardEaseOut,
+                keyPrefix: "history.card.delete"
+            )
+        }
     }
 
     static func shortcutNumber(for index: Int) -> Int? {
@@ -372,7 +497,8 @@ final class HistoryCardCollectionViewController: NSViewController, NSCollectionV
             entranceSheenDuration: input.latestItemEntranceSheenDuration,
             visualState: visualState,
             groupIconName: groupAppearance?.iconName,
-            groupColorHex: groupAppearance?.colorHex
+            groupColorHex: groupAppearance?.colorHex,
+            motionSpec: input.motionSpec
         )
         cell.syncLayerZPosition()
     }

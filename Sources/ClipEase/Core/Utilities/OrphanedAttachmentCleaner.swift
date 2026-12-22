@@ -23,7 +23,7 @@ enum OrphanedAttachmentCleaner {
         }
     ) -> ClipboardAttachmentCleanup {
         let referencedImages = Set(items.compactMap(\.imageFileName))
-        let referencedRichTexts = Set(items.compactMap(\.richTextFileName))
+        let referencedRichTexts = referencedRichTextAndCompanionFileNames(from: items)
         let imageCandidates = fileNames(
             in: try? ClipEaseStoragePaths.imagesDirectory(fileManager: fileManager),
             referencedFileNames: referencedImages,
@@ -40,6 +40,7 @@ enum OrphanedAttachmentCleaner {
         let richTextCandidates = fileNames(
             in: try? ClipEaseStoragePaths.richTextsDirectory(fileManager: fileManager),
             referencedFileNames: referencedRichTexts,
+            includeHiddenFiles: true,
             fileManager: fileManager,
             resourceValuesProvider: resourceValuesProvider
         ).subtracting(referencedRichTexts)
@@ -58,7 +59,7 @@ enum OrphanedAttachmentCleaner {
         }
     ) -> OrphanedAttachmentCleanupResult {
         let referencedImages = Set(items.compactMap(\.imageFileName))
-        let referencedRichTexts = Set(items.compactMap(\.richTextFileName))
+        let referencedRichTexts = referencedRichTextAndCompanionFileNames(from: items)
 
         var removedFiles = 0
         var removedBytes: UInt64 = 0
@@ -66,6 +67,7 @@ enum OrphanedAttachmentCleaner {
         cleanDirectory(
             try? ClipEaseStoragePaths.imagesDirectory(fileManager: fileManager),
             referencedFileNames: referencedImages,
+            includeHiddenFiles: false,
             fileManager: fileManager,
             resourceValuesProvider: resourceValuesProvider,
             removedFiles: &removedFiles,
@@ -74,6 +76,7 @@ enum OrphanedAttachmentCleaner {
         cleanDirectory(
             try? ClipEaseStoragePaths.thumbnailsDirectory(fileManager: fileManager),
             referencedFileNames: referencedImages,
+            includeHiddenFiles: false,
             fileManager: fileManager,
             resourceValuesProvider: resourceValuesProvider,
             removedFiles: &removedFiles,
@@ -82,6 +85,7 @@ enum OrphanedAttachmentCleaner {
         cleanDirectory(
             try? ClipEaseStoragePaths.richTextsDirectory(fileManager: fileManager),
             referencedFileNames: referencedRichTexts,
+            includeHiddenFiles: true,
             fileManager: fileManager,
             resourceValuesProvider: resourceValuesProvider,
             removedFiles: &removedFiles,
@@ -94,50 +98,77 @@ enum OrphanedAttachmentCleaner {
         )
     }
 
+    static func referencedRichTextAndCompanionFileNames(from items: [ClipboardItem]) -> Set<String> {
+        var names = Set<String>()
+        for fileName in items.compactMap(\.richTextFileName) {
+            names.insert(fileName)
+            names.insert(".\(fileName).raw.html")
+        }
+        return names
+    }
+
     private static func fileNames(
         in directoryURL: URL?,
         referencedFileNames: Set<String>,
+        includeHiddenFiles: Bool = false,
         fileManager: FileManager,
         resourceValuesProvider: @escaping AttachmentResourceValuesProvider
     ) -> Set<String> {
+        let options: FileManager.DirectoryEnumerationOptions = includeHiddenFiles ? [] : [.skipsHiddenFiles]
         guard let directoryURL,
               let fileURLs = try? fileManager.contentsOfDirectory(
                 at: directoryURL,
                 includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles]
+                options: options
               ) else {
             return []
         }
 
         return Set(fileURLs.compactMap { fileURL in
-            guard !referencedFileNames.contains(fileURL.lastPathComponent),
+            let name = fileURL.lastPathComponent
+            if name == ".DS_Store" {
+                return nil
+            }
+            if includeHiddenFiles, name.hasPrefix("."), !name.hasSuffix(".raw.html") {
+                return nil
+            }
+            guard !referencedFileNames.contains(name),
                   let values = try? resourceValuesProvider(fileURL, [.isRegularFileKey]),
                   values.isRegularFile == true else {
                 return nil
             }
-            return fileURL.lastPathComponent
+            return name
         })
     }
 
     private static func cleanDirectory(
         _ directoryURL: URL?,
         referencedFileNames: Set<String>,
+        includeHiddenFiles: Bool,
         fileManager: FileManager,
         resourceValuesProvider: @escaping AttachmentResourceValuesProvider,
         removedFiles: inout Int,
         removedBytes: inout UInt64
     ) {
+        let options: FileManager.DirectoryEnumerationOptions = includeHiddenFiles ? [] : [.skipsHiddenFiles]
         guard let directoryURL,
               let fileURLs = try? fileManager.contentsOfDirectory(
                 at: directoryURL,
                 includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
+                options: options
               ) else {
             return
         }
 
         for fileURL in fileURLs {
-            guard !referencedFileNames.contains(fileURL.lastPathComponent),
+            let name = fileURL.lastPathComponent
+            if name == ".DS_Store" {
+                continue
+            }
+            if includeHiddenFiles, name.hasPrefix("."), !name.hasSuffix(".raw.html") {
+                continue
+            }
+            guard !referencedFileNames.contains(name),
                   let values = try? resourceValuesProvider(fileURL, [.isRegularFileKey, .fileSizeKey]),
                   values.isRegularFile == true else {
                 continue

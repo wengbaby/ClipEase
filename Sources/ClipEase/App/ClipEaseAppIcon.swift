@@ -4,7 +4,6 @@ import AppKit
 enum ClipEaseAppIcon {
     private static var baseImage: NSImage?
     private static var resizedImages: [String: NSImage] = [:]
-    nonisolated(unsafe) private static let roundedImages = NSCache<NSString, NSImage>()
 
     static func image(size: NSSize? = nil) -> NSImage {
         let baseImage: NSImage
@@ -58,19 +57,43 @@ enum ClipEaseAppIcon {
 
     nonisolated static func roundedImage(_ image: NSImage, size: NSSize? = nil, radius: CGFloat? = nil) -> NSImage {
         let targetSize = size ?? image.size
-        let targetRadius = radius ?? nativeAppIconCornerRadius(for: targetSize)
-        let cacheKey = "\(ObjectIdentifier(image))|\(targetSize.width)x\(targetSize.height)|\(targetRadius)" as NSString
-        if let cached = roundedImages.object(forKey: cacheKey) {
-            return cached
+        guard targetSize.width > 0, targetSize.height > 0 else {
+            return image
         }
-        let rounded = NSImage(size: targetSize)
-        rounded.lockFocus()
-        let rect = NSRect(origin: .zero, size: targetSize)
-        NSBezierPath(roundedRect: rect, xRadius: targetRadius, yRadius: targetRadius).addClip()
-        image.draw(in: rect, from: NSRect(origin: .zero, size: image.size), operation: .copy, fraction: 1)
-        rounded.unlockFocus()
-        roundedImages.setObject(rounded, forKey: cacheKey)
-        return rounded
+        let targetRadius = radius ?? nativeAppIconCornerRadius(for: targetSize)
+        // 小尺寸图标按 2x Retina 像素绘制；全程使用线程安全 CGContext，且不以 ObjectIdentifier 缓存避免堆地址复用串图。
+        let scale: CGFloat = targetSize.width <= 32 ? 2 : 1
+        let pixelWidth = max(1, Int(ceil(targetSize.width * scale)))
+        let pixelHeight = max(1, Int(ceil(targetSize.height * scale)))
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: nil,
+                  width: pixelWidth,
+                  height: pixelHeight,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return image
+        }
+        context.interpolationQuality = .high
+        let drawRect = CGRect(x: 0, y: 0, width: CGFloat(pixelWidth), height: CGFloat(pixelHeight))
+        let scaledRadius = min(targetRadius * scale, min(drawRect.width, drawRect.height) / 2)
+        let clipPath = CGPath(
+            roundedRect: drawRect,
+            cornerWidth: scaledRadius,
+            cornerHeight: scaledRadius,
+            transform: nil
+        )
+        context.addPath(clipPath)
+        context.clip()
+        context.draw(cgImage, in: drawRect)
+        guard let rendered = context.makeImage() else {
+            return image
+        }
+        return NSImage(cgImage: rendered, size: targetSize)
     }
 
     nonisolated static func nativeAppIconCornerRadius(for size: NSSize) -> CGFloat {

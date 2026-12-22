@@ -28,8 +28,17 @@ final class HistoryPreviewWindowController {
     // Keeps tiny or 1px-edge images operable without returning to the old 220pt fixed image window.
     private let imagePreviewMinimumContentSize = CGSize(width: 180, height: 140)
     private let deferredContentLoadDelay: UInt64 = 50_000_000
-    private let bloomOpenDuration: TimeInterval = 0.34
-    private let bloomCloseDuration: TimeInterval = 0.22
+
+    private var currentMotionSpec: HistoryMotionSpec {
+        HistoryMotionSpec.current
+    }
+
+    var hasActiveAttachedLayerAnimationForTesting: Bool {
+        guard let keys = panel?.contentView?.layer?.animationKeys() else {
+            return false
+        }
+        return !keys.isEmpty
+    }
 
     init(clipboardWriter: ClipboardWriteCoordinator) {
         self.clipboardWriter = clipboardWriter
@@ -135,7 +144,7 @@ final class HistoryPreviewWindowController {
         )
         contentConfiguration = updatedConfiguration
         if nextSize != configuration.size {
-            panel.setFrame(placement.frame, display: true, animate: false)
+            applyAttachedPanelFrame(placement.frame, animated: true)
         }
         renderPreviewContent(panel: panel)
     }
@@ -200,7 +209,7 @@ final class HistoryPreviewWindowController {
                 onRetryOCR: onRetryOCR
             )
             self.parentWindow = parentWindow
-            panel.setFrame(frame, display: true, animate: false)
+            applyAttachedPanelFrame(frame, animated: true)
             renderPreviewContent(panel: panel)
             return panel.isVisible
         }
@@ -228,7 +237,21 @@ final class HistoryPreviewWindowController {
         )
         configureAttachedPanel(panel)
         detachPanelFromParent(panel)
-        panel.setFrame(frame, display: true, animate: false)
+
+        let wasClosing = isAttachedClosing
+        let interruptedTransform: CATransform3D? = wasClosing
+            ? panel.contentView?.layer.map(HistoryMotionLayerAnimator.currentTransform(of:))
+            : nil
+        let interruptedOpacity: Float? = wasClosing
+            ? panel.contentView?.layer.map(HistoryMotionLayerAnimator.currentOpacity(of:))
+            : nil
+
+        let shouldAnimateOpen = !isAlreadyVisible || wasClosing
+        if shouldAnimateOpen {
+            panel.setFrame(frame, display: true, animate: false)
+        } else {
+            applyAttachedPanelFrame(frame, animated: true)
+        }
         renderPreviewContent(panel: panel)
         (panel as? HistoryPreviewPanel)?.onEscape = { [weak self] in
             guard self?.panel === panel else {
@@ -240,11 +263,9 @@ final class HistoryPreviewWindowController {
 
         attachedAnimationGeneration &+= 1
         let animationGeneration = attachedAnimationGeneration
-        let shouldAnimateOpen = !isAlreadyVisible || isAttachedClosing
         isAttachedClosing = false
 
         if !shouldAnimateOpen {
-            panel.setFrame(frame, display: true, animate: false)
             panel.orderFrontRegardless()
             (panel as? HistoryPreviewPanel)?.onKeyStateChange?(false)
             if !shouldLoadImmediately {
@@ -258,10 +279,22 @@ final class HistoryPreviewWindowController {
                 )
             }
         } else {
-            panel.setFrame(frame, display: true)
-            prepareContentBloomLayer(panel, anchorX: arrowX, isOpening: true)
+            let spec = currentMotionSpec
+            let prepared = prepareContentBloomLayer(
+                panel,
+                anchorX: arrowX,
+                spec: spec,
+                interruptedTransform: interruptedTransform,
+                interruptedOpacity: interruptedOpacity
+            )
             panel.orderFrontRegardless()
-            animatePanelOpen(panel, animationGeneration: animationGeneration)
+            animatePanelOpen(
+                panel,
+                spec: spec,
+                fromTransform: prepared.transform,
+                fromOpacity: prepared.opacity,
+                animationGeneration: animationGeneration
+            )
             (panel as? HistoryPreviewPanel)?.onKeyStateChange?(false)
             if !shouldLoadImmediately {
                 scheduleContentLoad(
@@ -278,97 +311,109 @@ final class HistoryPreviewWindowController {
         return panel.isVisible
     }
 
-    private func animatePanelOpen(_ panel: NSPanel, animationGeneration: UInt64) {
+    private func applyAttachedPanelFrame(_ targetFrame: CGRect, animated: Bool) {
+        guard let panel else {
+            return
+        }
+        let delta = abs(panel.frame.minX - targetFrame.minX)
+            + abs(panel.frame.minY - targetFrame.minY)
+            + abs(panel.frame.width - targetFrame.width)
+            + abs(panel.frame.height - targetFrame.height)
+        guard delta > 0.5 else {
+            return
+        }
+        let spec = currentMotionSpec
+        guard animated, spec.previewRepositionDuration > 0 else {
+            panel.setFrame(targetFrame, display: true, animate: false)
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = spec.previewRepositionDuration
+            context.timingFunction = spec.previewRepositionCurve.timingFunction
+            panel.animator().setFrame(targetFrame, display: true)
+        }
+    }
+
+    private func animatePanelOpen(
+        _ panel: NSPanel,
+        spec: HistoryMotionSpec,
+        fromTransform: CATransform3D,
+        fromOpacity: Float,
+        animationGeneration: UInt64
+    ) {
         guard let layer = panel.contentView?.layer else {
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = bloomOpenDuration
+                context.duration = spec.previewOpenDuration
                 panel.contentView?.animator().alphaValue = 1
             }
             return
         }
 
-        let scaleAnimation = CAKeyframeAnimation(keyPath: "transform")
-        scaleAnimation.duration = bloomOpenDuration
-        scaleAnimation.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
-        scaleAnimation.values = [
-            NSValue(caTransform3D: CATransform3DMakeScale(0.12, 0.04, 1)),
-            NSValue(caTransform3D: CATransform3DMakeScale(0.5, 0.5, 1)),
-            NSValue(caTransform3D: CATransform3DIdentity)
-        ]
-        scaleAnimation.keyTimes = [0, 0.55, 1]
-        scaleAnimation.fillMode = .forwards
-        scaleAnimation.isRemovedOnCompletion = false
-
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = bloomOpenDuration
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
-            panel.contentView?.animator().alphaValue = 1
-            layer.opacity = 1
-            layer.add(scaleAnimation, forKey: "bloomOpen")
-            layer.transform = CATransform3DIdentity
-        } completionHandler: { [weak self, weak panel] in
-            MainActor.assumeIsolated {
-                guard let self,
-                      self.attachedAnimationGeneration == animationGeneration else {
-                    return
-                }
-                self.resetContentBloomLayer(panel)
+        HistoryMotionLayerAnimator.animateTransformAndOpacity(
+            on: layer,
+            fromTransform: fromTransform,
+            toTransform: CATransform3DIdentity,
+            fromOpacity: fromOpacity,
+            toOpacity: 1,
+            duration: spec.previewOpenDuration,
+            curve: spec.previewOpenCurve,
+            spring: spec.previewOpenSpring,
+            opacityDuration: min(spec.previewOpenDuration, 0.14),
+            keyPrefix: "preview.bloomOpen"
+        ) { [weak self, weak panel] in
+            guard let self,
+                  self.attachedAnimationGeneration == animationGeneration else {
+                return
             }
+            self.resetContentBloomLayer(panel)
         }
     }
 
-    private func prepareContentBloomLayer(_ panel: NSPanel, anchorX: CGFloat, isOpening: Bool) {
+    private func prepareContentBloomLayer(
+        _ panel: NSPanel,
+        anchorX: CGFloat,
+        spec: HistoryMotionSpec,
+        interruptedTransform: CATransform3D?,
+        interruptedOpacity: Float?
+    ) -> (transform: CATransform3D, opacity: Float) {
+        let fallbackTransform = HistoryMotionLayerAnimator.makeTransform(
+            scale: spec.previewOpenInitialScale,
+            translateY: spec.previewOpenInitialOffsetY
+        )
         guard let contentView = panel.contentView else {
-            return
+            return (interruptedTransform ?? fallbackTransform, interruptedOpacity ?? 0)
         }
 
         contentView.wantsLayer = true
+        contentView.alphaValue = 1
         guard let layer = contentView.layer else {
-            return
+            return (interruptedTransform ?? fallbackTransform, interruptedOpacity ?? 0)
         }
 
         let width = max(contentView.bounds.width, panel.frame.width, 1)
         let normalizedAnchorX = min(max(anchorX / width, 0.08), 0.92)
-        updateLayerAnchorPoint(layer, anchorPoint: CGPoint(x: normalizedAnchorX, y: 0))
-        contentView.alphaValue = isOpening ? 0 : 1
-        layer.opacity = isOpening ? 0 : 1
-        layer.transform = isOpening ? previewBloomCollapsedTransform : CATransform3DIdentity
-    }
+        HistoryMotionLayerAnimator.setAnchorPoint(CGPoint(x: normalizedAnchorX, y: 0), on: layer)
 
-    private var previewBloomCollapsedTransform: CATransform3D {
-        CATransform3DMakeScale(0.12, 0.04, 1)
-    }
-
-    private func updateLayerAnchorPoint(_ layer: CALayer, anchorPoint: CGPoint) {
-        guard layer.anchorPoint != anchorPoint else {
-            return
-        }
-
+        let startTransform = interruptedTransform ?? fallbackTransform
+        let startOpacity = interruptedOpacity ?? 0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let oldOrigin = layer.frame.origin
-        layer.anchorPoint = anchorPoint
-        let newOrigin = layer.frame.origin
-        layer.position = CGPoint(
-            x: layer.position.x - newOrigin.x + oldOrigin.x,
-            y: layer.position.y - newOrigin.y + oldOrigin.y
-        )
+        layer.removeAllAnimations()
+        layer.opacity = startOpacity
+        layer.transform = startTransform
         CATransaction.commit()
+        return (startTransform, startOpacity)
     }
 
     private func resetContentBloomLayer(_ panel: NSPanel?) {
-        guard let contentView = panel?.contentView,
-              let layer = contentView.layer else {
+        guard let contentView = panel?.contentView else {
             return
         }
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
         contentView.alphaValue = 1
-        layer.opacity = 1
-        layer.transform = CATransform3DIdentity
-        updateLayerAnchorPoint(layer, anchorPoint: CGPoint(x: 0.5, y: 0.5))
-        CATransaction.commit()
+        if let layer = contentView.layer {
+            HistoryMotionLayerAnimator.resetLayer(layer, restoreCenterAnchor: true)
+        }
     }
 
     func close() {
@@ -400,52 +445,64 @@ final class HistoryPreviewWindowController {
             parentWindow?.makeKey()
             return
         }
+        if isAttachedClosing {
+            return
+        }
 
         attachedAnimationGeneration &+= 1
         let animationGeneration = attachedAnimationGeneration
         isAttachedClosing = true
+        let spec = currentMotionSpec
 
-        let scaleAnimation = CAKeyframeAnimation(keyPath: "transform")
-        scaleAnimation.duration = bloomCloseDuration
-        scaleAnimation.timingFunction = CAMediaTimingFunction(controlPoints: 0.7, 0.0, 0.84, 0.0)
-        scaleAnimation.values = [
-            NSValue(caTransform3D: CATransform3DIdentity),
-            NSValue(caTransform3D: CATransform3DMakeScale(0.85, 0.85, 1)),
-            NSValue(caTransform3D: CATransform3DMakeScale(0.12, 0.04, 1))
-        ]
-        scaleAnimation.keyTimes = [0, 0.5, 1]
-        scaleAnimation.fillMode = .forwards
-        scaleAnimation.isRemovedOnCompletion = false
-
-        if let layer = panel.contentView?.layer {
-            updateLayerAnchorPoint(layer, anchorPoint: CGPoint(x: attachedAnimationAnchorX, y: 0))
-            layer.add(scaleAnimation, forKey: "bloomClose")
-            layer.transform = CATransform3DMakeScale(0.12, 0.04, 1)
+        let finishClose: @MainActor () -> Void = { [weak self, weak panel] in
+            guard let self,
+                  self.attachedAnimationGeneration == animationGeneration else {
+                return
+            }
+            self.isAttachedClosing = false
+            if let contentView = panel?.contentView {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                contentView.layer?.removeAllAnimations()
+                contentView.layer?.opacity = 0
+                CATransaction.commit()
+                contentView.alphaValue = 0
+            }
+            panel?.orderOut(nil)
+            Self.releaseHostedContent(from: panel)
+            parentWindow?.makeKey()
         }
 
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = bloomCloseDuration
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.7, 0.0, 0.84, 0.0)
-            panel.contentView?.animator().alphaValue = 0
-            panel.contentView?.layer?.opacity = 0
-        } completionHandler: { [weak self, weak panel] in
-            MainActor.assumeIsolated {
-                guard self?.attachedAnimationGeneration == animationGeneration else {
-                    return
-                }
-                self?.isAttachedClosing = false
-                panel?.contentView?.alphaValue = 0
-                panel?.contentView?.layer?.opacity = 0
-                panel?.contentView?.layer?.transform = CATransform3DIdentity
-                panel?.orderOut(nil)
-                parentWindow?.makeKey()
-                Self.releaseHostedContent(from: panel)
+        if let contentView = panel.contentView {
+            contentView.wantsLayer = true
+            if let layer = contentView.layer {
+                let startTransform = HistoryMotionLayerAnimator.currentTransform(of: layer)
+                let startOpacity = HistoryMotionLayerAnimator.currentOpacity(of: layer)
+                HistoryMotionLayerAnimator.setAnchorPoint(CGPoint(x: attachedAnimationAnchorX, y: 0), on: layer)
+                let endTransform = HistoryMotionLayerAnimator.makeTransform(
+                    scale: spec.previewCloseTargetScale,
+                    translateY: spec.previewCloseTargetOffsetY
+                )
+                HistoryMotionLayerAnimator.animateTransformAndOpacity(
+                    on: layer,
+                    fromTransform: startTransform,
+                    toTransform: endTransform,
+                    fromOpacity: startOpacity,
+                    toOpacity: 0,
+                    duration: spec.previewCloseDuration,
+                    curve: spec.previewCloseCurve,
+                    keyPrefix: "preview.bloomClose",
+                    completion: finishClose
+                )
+                return
             }
         }
+
+        finishClose()
     }
 
     func move(anchorScreenPoint: CGPoint, screenFrame: CGRect) {
-        guard let panel, panel.isVisible else {
+        guard let panel, panel.isVisible, !isAttachedClosing else {
             return
         }
 
@@ -815,21 +872,58 @@ final class HistoryPreviewWindowController {
         }
     }
 
-    private func closeDetachedPreview(_ detachedPanel: NSPanel) {
+    func closeDetachedPreview(_ detachedPanel: NSPanel) {
         let panelID = ObjectIdentifier(detachedPanel)
         detachedPanels.removeValue(forKey: panelID)
         removeDetachedEscapeKeyMonitorIfNeeded()
         (detachedPanel as? HistoryPreviewPanel)?.onKeyStateChange?(false)
         (detachedPanel as? HistoryPreviewPanel)?.onEscape = nil
-        detachedPanel.contentView = NSView()
+        let spec = currentMotionSpec
+
+        let finalizeDetachedClose: @MainActor () -> Void = { [weak detachedPanel] in
+            guard let detachedPanel else {
+                return
+            }
+            if let contentView = detachedPanel.contentView {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                contentView.layer?.removeAllAnimations()
+                contentView.layer?.opacity = 0
+                CATransaction.commit()
+                contentView.alphaValue = 0
+            }
+            detachedPanel.orderOut(nil)
+            detachedPanel.alphaValue = 1
+            Self.releaseHostedContent(from: detachedPanel)
+        }
+
+        if let contentView = detachedPanel.contentView {
+            contentView.wantsLayer = true
+            if let layer = contentView.layer {
+                HistoryMotionLayerAnimator.setAnchorPoint(CGPoint(x: 0.5, y: 0.5), on: layer)
+                let endTransform = HistoryMotionLayerAnimator.makeTransform(scale: spec.detachedPreviewCloseScale)
+                HistoryMotionLayerAnimator.animateTransformAndOpacity(
+                    on: layer,
+                    fromTransform: HistoryMotionLayerAnimator.currentTransform(of: layer),
+                    toTransform: endTransform,
+                    fromOpacity: HistoryMotionLayerAnimator.currentOpacity(of: layer),
+                    toOpacity: 0,
+                    duration: spec.detachedPreviewCloseDuration,
+                    curve: .easeInPreviewExit,
+                    keyPrefix: "preview.detachedClose",
+                    completion: finalizeDetachedClose
+                )
+                return
+            }
+        }
+
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.10
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.7, 0.0, 0.84, 0.0)
+            context.duration = spec.detachedPreviewCloseDuration
+            context.timingFunction = HistoryMotionCurve.easeInPreviewExit.timingFunction
             detachedPanel.animator().alphaValue = 0
-        } completionHandler: { [weak detachedPanel] in
-            MainActor.assumeIsolated {
-                detachedPanel?.orderOut(nil)
-                detachedPanel?.alphaValue = 1
+        } completionHandler: {
+            Task { @MainActor in
+                finalizeDetachedClose()
             }
         }
     }

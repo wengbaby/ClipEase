@@ -90,8 +90,8 @@ import Testing
     let didWrite = coordinator.writeText("  self copy  ")
 
     #expect(didWrite)
-    #expect(registeredPayload == .text("self copy"))
-    #expect(pasteboard.string(forType: .string) == "self copy")
+    #expect(registeredPayload == .text("  self copy  "))
+    #expect(pasteboard.string(forType: .string) == "  self copy  ")
 }
 
 @MainActor
@@ -128,6 +128,19 @@ import Testing
 
     let extracted = ClipboardPayloadImporter.extractPlainText(fromHTMLData: html)
     #expect(extracted == "Hello & world <1>\nLine's \"two\" 中文")
+
+    // 验证 UTF-16 与 GB18030 编码回退
+    let utf16Data = "<p>UTF16 中文测试</p>".data(using: .utf16)!
+    #expect(ClipboardPayloadImporter.extractPlainText(fromHTMLData: utf16Data) == "UTF16 中文测试")
+
+    let gb18030Encoding = String.Encoding(
+        rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        )
+    )
+    if let gbData = "<div>GB18030 中文网页</div>".data(using: gb18030Encoding) {
+        #expect(ClipboardPayloadImporter.extractPlainText(fromHTMLData: gbData) == "GB18030 中文网页")
+    }
 }
 
 @MainActor
@@ -214,7 +227,7 @@ import Testing
     #expect(store.items.isEmpty)
 }
 
-private struct EmptyClipboardHistoryRepository: ClipboardHistoryRepository {
+struct EmptyClipboardHistoryRepository: ClipboardHistoryRepository {
     func loadSnapshot() throws -> ClipboardHistorySnapshot {
         ClipboardHistorySnapshot(items: [], groups: [])
     }

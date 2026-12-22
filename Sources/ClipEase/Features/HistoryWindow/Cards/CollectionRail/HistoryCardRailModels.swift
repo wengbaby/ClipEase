@@ -11,6 +11,31 @@ struct HistoryCardGroupAppearance: Equatable, Sendable {
     let colorHex: String?
 }
 
+enum HistoryCardRailMutationIntent: Equatable, Sendable {
+    case instantBatch
+    case discreteDelete(Set<HistoryPreviewItem.ID>)
+    case discreteReorder(Set<HistoryPreviewItem.ID>)
+    case discreteInsert(Set<HistoryPreviewItem.ID>)
+
+    var affectedIDs: Set<HistoryPreviewItem.ID> {
+        switch self {
+        case .instantBatch:
+            []
+        case .discreteDelete(let ids),
+             .discreteReorder(let ids),
+             .discreteInsert(let ids):
+            ids
+        }
+    }
+}
+
+struct HistoryCardRailMutationToken: Equatable, Sendable {
+    let revision: UInt64
+    let intent: HistoryCardRailMutationIntent
+
+    static let instant = HistoryCardRailMutationToken(revision: 0, intent: .instantBatch)
+}
+
 struct HistoryCardRailSnapshotInput: Equatable {
     let items: [HistoryPreviewItem]
     let appliedSearchQuery: String
@@ -23,6 +48,8 @@ struct HistoryCardRailSnapshotInput: Equatable {
     let isSearchActive: Bool
     let isOpenAnimationActive: Bool
     let latestItemEntranceSheenDuration: TimeInterval
+    let motionSpec: HistoryMotionSpec
+    let mutationToken: HistoryCardRailMutationToken
 
     init(
         items: [HistoryPreviewItem],
@@ -35,7 +62,9 @@ struct HistoryCardRailSnapshotInput: Equatable {
         groupAppearanceByID: [ClipboardGroup.ID: HistoryCardGroupAppearance] = [:],
         isSearchActive: Bool = false,
         isOpenAnimationActive: Bool = false,
-        latestItemEntranceSheenDuration: TimeInterval = 1.8
+        latestItemEntranceSheenDuration: TimeInterval = 0.75,
+        motionSpec: HistoryMotionSpec? = nil,
+        mutationToken: HistoryCardRailMutationToken = .instant
     ) {
         self.items = items
         self.appliedSearchQuery = appliedSearchQuery
@@ -48,6 +77,11 @@ struct HistoryCardRailSnapshotInput: Equatable {
         self.isSearchActive = isSearchActive
         self.isOpenAnimationActive = isOpenAnimationActive
         self.latestItemEntranceSheenDuration = latestItemEntranceSheenDuration
+        self.motionSpec = motionSpec ?? HistoryMotionSpec.resolve(
+            style: glassEnvironment.prefersGlassMotion ? .springGlass : .minimalFade,
+            reduceMotion: glassEnvironment.reduceMotion
+        )
+        self.mutationToken = mutationToken
     }
 }
 

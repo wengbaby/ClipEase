@@ -89,8 +89,8 @@ enum PasteboardWriter {
         richTextData: Data? = nil,
         registerSelfWrite: @escaping SelfWriteRegistration = { _, _ in }
     ) -> Bool {
-        let normalizedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedText.isEmpty,
+        let hasVisibleContent = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasVisibleContent,
               backend.clearContents() else {
             return false
         }
@@ -101,15 +101,15 @@ enum PasteboardWriter {
         } else {
             richTextSucceeded = true
         }
-        let plainTextSucceeded = backend.setString(normalizedText, .string)
+        let plainTextSucceeded = backend.setString(text, .string)
         guard richTextSucceeded, plainTextSucceeded else {
             _ = backend.clearContents()
             return false
         }
 
         let payload: ClipboardSelfWritePayload = richTextData == nil
-            ? .text(normalizedText)
-            : .richText(normalizedText)
+            ? .text(text)
+            : .richText(text)
         registerSelfWrite(backend.changeCount(), payload)
         return true
     }

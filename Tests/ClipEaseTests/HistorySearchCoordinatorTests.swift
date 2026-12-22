@@ -489,6 +489,19 @@ import Testing
     #expect(filtered.map(\.id) == [ocrItem.id])
 }
 
+@Test func searchCoordinatorMergesSourceItemsWithoutDuplicates() {
+    let first = ClipboardItem.text("one", sourceApp: .clipease)
+    let second = ClipboardItem.text("two", sourceApp: .clipease)
+    let third = ClipboardItem.text("three", sourceApp: .clipease)
+
+    let merged = HistorySearchCoordinator.mergedSourceItems(
+        existingSourceItems: [first, second, first],
+        additionalSourceItems: [second, third]
+    )
+
+    #expect(merged.map(\.id) == [first.id, second.id, third.id])
+}
+
 private final class SearchQueryRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var storedQueries: [ClipboardSearchQuery] = []

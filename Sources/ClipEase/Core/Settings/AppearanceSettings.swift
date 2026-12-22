@@ -2,6 +2,22 @@ import AppKit
 import Foundation
 import SwiftUI
 
+enum AppearanceMotionStyle: String, CaseIterable, Identifiable, Sendable {
+    case springGlass
+    case crispNative
+    case minimalFade
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .springGlass: L("灵动弹性")
+        case .crispNative: L("克制高效")
+        case .minimalFade: L("极简淡入")
+        }
+    }
+}
+
 enum AppearanceColorTheme: String, CaseIterable, Identifiable, Sendable {
     case light
     case dark
@@ -333,6 +349,7 @@ final class AppearanceSettings: ObservableObject {
         static let groupColorIntensity = "appearance.groupColorIntensity"
         static let toolbarTextContrast = "appearance.toolbarTextContrast"
         static let glassMotionEnabled = "appearance.glassMotionEnabled"
+        static let motionStyle = "appearance.motionStyle"
         static let typographyPrefix = "appearance.typography."
     }
 
@@ -345,8 +362,13 @@ final class AppearanceSettings: ObservableObject {
     @Published var cardHeaderColorIntensity: Double { didSet { save() } }
     @Published var groupColorIntensity: Double { didSet { save() } }
     @Published var toolbarTextContrast: Double { didSet { save() } }
-    @Published var glassMotionEnabled: Bool { didSet { save() } }
+    @Published var motionStyle: AppearanceMotionStyle { didSet { save() } }
     @Published private(set) var typographies: [AppearanceTypographyRole: AppearanceTypography] { didSet { save() } }
+
+    var glassMotionEnabled: Bool {
+        get { motionStyle != .minimalFade }
+        set { motionStyle = newValue ? .springGlass : .minimalFade }
+    }
 
     private let userDefaults: UserDefaults
 
@@ -361,7 +383,14 @@ final class AppearanceSettings: ObservableObject {
         cardHeaderColorIntensity = Self.opacity(for: Key.cardHeaderColorIntensity, from: userDefaults, fallback: 1)
         groupColorIntensity = Self.opacity(for: Key.groupColorIntensity, from: userDefaults, fallback: 1)
         toolbarTextContrast = Self.opacity(for: Key.toolbarTextContrast, from: userDefaults, fallback: 1)
-        glassMotionEnabled = userDefaults.object(forKey: Key.glassMotionEnabled) as? Bool ?? true
+        if let rawStyle = userDefaults.string(forKey: Key.motionStyle),
+           let parsedStyle = AppearanceMotionStyle(rawValue: rawStyle) {
+            motionStyle = parsedStyle
+        } else if let legacyGlassMotion = userDefaults.object(forKey: Key.glassMotionEnabled) as? Bool {
+            motionStyle = legacyGlassMotion ? .springGlass : .minimalFade
+        } else {
+            motionStyle = .springGlass
+        }
         typographies = Dictionary(uniqueKeysWithValues: AppearanceTypographyRole.allCases.map { role in
             (role, Self.typography(for: role, from: userDefaults))
         })
@@ -392,7 +421,7 @@ final class AppearanceSettings: ObservableObject {
         cardHeaderColorIntensity = 1
         groupColorIntensity = 1
         toolbarTextContrast = 1
-        glassMotionEnabled = true
+        motionStyle = .springGlass
         typographies = Dictionary(uniqueKeysWithValues: AppearanceTypographyRole.allCases.map { ($0, $0.defaultTypography) })
     }
 
@@ -420,7 +449,8 @@ final class AppearanceSettings: ObservableObject {
         userDefaults.set(cardHeaderColorIntensity, forKey: Key.cardHeaderColorIntensity)
         userDefaults.set(groupColorIntensity, forKey: Key.groupColorIntensity)
         userDefaults.set(toolbarTextContrast, forKey: Key.toolbarTextContrast)
-        userDefaults.set(glassMotionEnabled, forKey: Key.glassMotionEnabled)
+        userDefaults.set(motionStyle.rawValue, forKey: Key.motionStyle)
+        userDefaults.set(motionStyle != .minimalFade, forKey: Key.glassMotionEnabled)
         for role in AppearanceTypographyRole.allCases {
             let typography = typography(for: role)
             let prefix = Key.typographyPrefix + role.rawValue + "."

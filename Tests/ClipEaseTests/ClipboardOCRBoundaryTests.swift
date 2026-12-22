@@ -252,6 +252,63 @@ import Testing
     #expect(PreviewOCRActionURLBuilder.safeURL(for: .phone("1234567890123456")) == nil)
 }
 
+@Test func ocrTimeoutCancelsSlowRecognizerAndCompletesPromptlyWhenValueWins() async {
+    let cancellationProbe = OCRCancellationFlag()
+    let slowTask = Task<Int, Never> {
+        do {
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            return 1
+        } catch {
+            cancellationProbe.markCancelled()
+            return 0
+        }
+    }
+
+    let timeoutResult = await ClipboardOCRTimeout.wait(
+        for: slowTask,
+        nanoseconds: 15_000_000
+    )
+    switch timeoutResult {
+    case .timedOut:
+        break
+    case .value, .cancelled:
+        Issue.record("Expected .timedOut for slow task")
+    }
+
+    for _ in 0..<50 where !cancellationProbe.isCancelled {
+        try? await Task.sleep(nanoseconds: 2_000_000)
+    }
+    #expect(cancellationProbe.isCancelled)
+
+    let fastStart = CFAbsoluteTimeGetCurrent()
+    let fastTask = Task<Int, Never> { 42 }
+    let fastResult = await ClipboardOCRTimeout.wait(
+        for: fastTask,
+        nanoseconds: 5_000_000_000
+    )
+    let elapsed = CFAbsoluteTimeGetCurrent() - fastStart
+    switch fastResult {
+    case .value(let value):
+        #expect(value == 42)
+    case .timedOut, .cancelled:
+        Issue.record("Expected .value(42) for fast task")
+    }
+    #expect(elapsed < 1.0)
+}
+
+private final class OCRCancellationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.withLock { cancelled }
+    }
+
+    func markCancelled() {
+        lock.withLock { cancelled = true }
+    }
+}
+
 private final class ControlledUncooperativeOCRRecognizer: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Void, Never>?

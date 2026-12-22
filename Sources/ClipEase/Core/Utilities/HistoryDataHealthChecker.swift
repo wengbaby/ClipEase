@@ -114,9 +114,11 @@ enum HistoryDataHealthChecker {
             return !fileManager.fileExists(atPath: fileURL.path)
         }.count
 
+        let referencedRichTextFilesAndCompanions = OrphanedAttachmentCleaner
+            .referencedRichTextAndCompanionFileNames(from: items)
         let orphaned = orphanedAttachmentUsage(
             referencedImages: referencedImages,
-            referencedRichTexts: referencedRichTexts,
+            referencedRichTexts: referencedRichTextFilesAndCompanions,
             fileManager: fileManager,
             resourceValuesProvider: resourceValuesProvider
         )
@@ -153,6 +155,7 @@ enum HistoryDataHealthChecker {
         scanOrphanedDirectory(
             try? ClipEaseStoragePaths.imagesDirectory(fileManager: fileManager),
             referencedFileNames: referencedImages,
+            includeHiddenFiles: false,
             fileManager: fileManager,
             resourceValuesProvider: resourceValuesProvider,
             files: &files,
@@ -161,6 +164,7 @@ enum HistoryDataHealthChecker {
         scanOrphanedDirectory(
             try? ClipEaseStoragePaths.thumbnailsDirectory(fileManager: fileManager),
             referencedFileNames: referencedImages,
+            includeHiddenFiles: false,
             fileManager: fileManager,
             resourceValuesProvider: resourceValuesProvider,
             files: &files,
@@ -169,6 +173,7 @@ enum HistoryDataHealthChecker {
         scanOrphanedDirectory(
             try? ClipEaseStoragePaths.richTextsDirectory(fileManager: fileManager),
             referencedFileNames: referencedRichTexts,
+            includeHiddenFiles: true,
             fileManager: fileManager,
             resourceValuesProvider: resourceValuesProvider,
             files: &files,
@@ -181,22 +186,31 @@ enum HistoryDataHealthChecker {
     private static func scanOrphanedDirectory(
         _ directoryURL: URL?,
         referencedFileNames: Set<String>,
+        includeHiddenFiles: Bool,
         fileManager: FileManager,
         resourceValuesProvider: @escaping AttachmentResourceValuesProvider,
         files: inout Int,
         bytes: inout UInt64
     ) {
+        let options: FileManager.DirectoryEnumerationOptions = includeHiddenFiles ? [] : [.skipsHiddenFiles]
         guard let directoryURL,
               let fileURLs = try? fileManager.contentsOfDirectory(
                 at: directoryURL,
                 includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
+                options: options
               ) else {
             return
         }
 
         for fileURL in fileURLs {
-            guard !referencedFileNames.contains(fileURL.lastPathComponent),
+            let name = fileURL.lastPathComponent
+            if name == ".DS_Store" {
+                continue
+            }
+            if includeHiddenFiles, name.hasPrefix("."), !name.hasSuffix(".raw.html") {
+                continue
+            }
+            guard !referencedFileNames.contains(name),
                   let values = try? resourceValuesProvider(fileURL, [.isRegularFileKey, .fileSizeKey]),
                   values.isRegularFile == true else {
                 continue

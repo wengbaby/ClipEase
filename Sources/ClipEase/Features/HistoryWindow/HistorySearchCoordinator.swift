@@ -308,9 +308,13 @@ final class HistorySearchCoordinator: ObservableObject {
                     existingItems: existingItems,
                     filteredPage: filteredPage
                 )
+                let mergedSources = Self.mergedSourceItems(
+                    existingSourceItems: existingSourceItems,
+                    additionalSourceItems: repositoryItems
+                )
                 let result = HistorySearchFilterResult(
                     items: mergedItems,
-                    sourceItems: existingSourceItems + repositoryItems,
+                    sourceItems: mergedSources,
                     repositoryResultCount: offset + repositoryItems.count,
                     canLoadMore: repositoryItems.count == pageSize
                 )
@@ -340,6 +344,23 @@ final class HistorySearchCoordinator: ObservableObject {
     ) -> [HistoryPreviewItem] {
         let existingIDs = Set(existingItems.map(\.id))
         return existingItems + filteredPage.filter { !existingIDs.contains($0.id) }
+    }
+
+    nonisolated static func mergedSourceItems(
+        existingSourceItems: [ClipboardItem],
+        additionalSourceItems: [ClipboardItem]
+    ) -> [ClipboardItem] {
+        var seenIDs = Set<ClipboardItem.ID>()
+        seenIDs.reserveCapacity(existingSourceItems.count + additionalSourceItems.count)
+        var merged: [ClipboardItem] = []
+        merged.reserveCapacity(existingSourceItems.count + additionalSourceItems.count)
+        for item in existingSourceItems where seenIDs.insert(item.id).inserted {
+            merged.append(item)
+        }
+        for item in additionalSourceItems where seenIDs.insert(item.id).inserted {
+            merged.append(item)
+        }
+        return merged
     }
 }
 

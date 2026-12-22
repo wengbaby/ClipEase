@@ -230,6 +230,19 @@ struct SQLiteSchemaManager {
         )) ?? 0) == 1
     }
 
+    static let pinyinTrigramUnavailableStateKey = "pinyin_trigram_unavailable"
+
+    static func isPinyinTrigramMarkedUnavailable(in database: SQLiteDatabase) -> Bool {
+        ((try? database.queryInt(
+            """
+            SELECT COUNT(*)
+            FROM clipboard_search_index_state
+            WHERE key = ? AND value = '1'
+            """,
+            values: [.text(pinyinTrigramUnavailableStateKey)]
+        )) ?? 0) > 0
+    }
+
     static func ensurePinyinSearchIndexTable(in database: SQLiteDatabase) throws {
         try database.execute("""
             CREATE TABLE IF NOT EXISTS clipboard_items_pinyin_meta (
@@ -256,6 +269,13 @@ struct SQLiteSchemaManager {
             if !message.contains("trigram") && !message.contains("tokenizer") && !message.contains("fts5") {
                 throw error
             }
+            try? database.execute(
+                """
+                INSERT OR REPLACE INTO clipboard_search_index_state (key, value, updated_at)
+                VALUES (?, '1', ?)
+                """,
+                values: [.text(pinyinTrigramUnavailableStateKey), .double(Date().timeIntervalSince1970)]
+            )
         }
     }
 

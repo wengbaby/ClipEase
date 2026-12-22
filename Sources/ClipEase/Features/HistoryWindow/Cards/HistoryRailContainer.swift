@@ -31,7 +31,9 @@ extension HistoryWindowView {
             groupAppearanceByID: groupAppearanceByID,
             isSearchActive: isSearchActive,
             isOpenAnimationActive: inputState.isOpenAnimationActiveSnapshot,
-            latestItemEntranceSheenDuration: latestItemEntranceSheenDuration
+            latestItemEntranceSheenDuration: latestItemEntranceSheenDuration,
+            motionSpec: motionSpec,
+            mutationToken: railMutationToken
         )
         let callbacks = HistoryCardRailCallbacks(
             onClick: { item in

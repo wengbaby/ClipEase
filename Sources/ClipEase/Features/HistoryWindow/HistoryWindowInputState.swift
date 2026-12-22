@@ -555,6 +555,7 @@ final class HistoryWindowInputState: ObservableObject, @unchecked Sendable {
     @Published private(set) var defaultFocusRequest: HistoryDefaultFocusRequest?
     @Published private(set) var presentationRequest: HistoryPresentationRequest?
     @Published private(set) var windowHideRequestID = UUID()
+    @Published private(set) var windowShowFocusRequestID = UUID()
     @Published private(set) var isWindowVisible = false
     private(set) var isWindowPresented = false
     @Published private(set) var isPreviewContentActive = false
@@ -572,6 +573,19 @@ final class HistoryWindowInputState: ObservableObject, @unchecked Sendable {
     private var previewActive = false
     private var previewKeyWindowActive = false
     private var searchHasHandedOffFocusToCard = false
+    private var searchTokenSuggestionMenuVisible = false
+
+    var isSearchTokenSuggestionMenuVisibleSnapshot: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return searchTokenSuggestionMenuVisible
+    }
+
+    func setSearchTokenSuggestionMenuVisible(_ isVisible: Bool) {
+        lock.lock()
+        searchTokenSuggestionMenuVisible = isVisible
+        lock.unlock()
+    }
 
     var isTextInputFocusedSnapshot: Bool {
         lock.lock()
@@ -666,6 +680,13 @@ final class HistoryWindowInputState: ObservableObject, @unchecked Sendable {
     func requestWindowHideCleanup() {
         setWindowPresented(false)
         windowHideRequestID = UUID()
+    }
+
+    func requestImmediateCardFocusOnShow() {
+        setTextInputFocused(false)
+        setAppTextFirstResponderActive(false)
+        setSearchHasHandedOffFocusToCard(false)
+        windowShowFocusRequestID = UUID()
     }
 
     func setCommandKeyPressed(_ isPressed: Bool) {
@@ -782,6 +803,7 @@ final class HistoryWindowInputState: ObservableObject, @unchecked Sendable {
         setAppTextFirstResponderActive(false)
         setPreviewActive(false)
         setPreviewKeyWindowActive(false)
+        setSearchTokenSuggestionMenuVisible(false)
         if isPreviewContentActive {
             isPreviewContentActive = false
         }

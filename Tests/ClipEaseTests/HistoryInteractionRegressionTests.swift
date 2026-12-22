@@ -31,15 +31,9 @@ import Testing
     #expect(SearchTextField.textCommitDelayNanoseconds == 60_000_000)
 }
 
-@Test func searchFieldKeepsSelectedTokensInsideAvailableWidth() {
-    #expect(SearchFieldLayoutPolicy.inputWidth(
-        availableWidth: 320,
-        hasTokens: true
-    ) == 160)
-    #expect(SearchFieldLayoutPolicy.inputWidth(
-        availableWidth: 320,
-        hasTokens: false
-    ) == 317)
+@Test func searchFieldPolicyUsesAdaptiveSuggestionWidthBounds() {
+    #expect(SearchTokenSuggestionPanelLayoutPolicy.adaptiveWidth(contentMaxWidth: 120) == 180)
+    #expect(SearchTokenSuggestionPanelLayoutPolicy.adaptiveWidth(contentMaxWidth: 420) == 360)
 }
 
 @Test func searchHandoffSequenceAllowsFirstCardPreviewWithoutRefocusingSearchField() {

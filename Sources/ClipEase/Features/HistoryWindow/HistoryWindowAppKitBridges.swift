@@ -326,38 +326,23 @@ struct HorizontalScrollWheelRedirector: NSViewRepresentable {
                 return false
             }
 
-            let clipView = scrollView.contentView
-            let documentWidth = scrollView.documentView?.bounds.width ?? 0
-            let maxX = max(documentWidth - clipView.bounds.width, 0)
-            let multiplier: CGFloat = event.hasPreciseScrollingDeltas ? 5.0 : 18.0
-            let delta = -event.scrollingDeltaY * multiplier
-            if !event.hasPreciseScrollingDeltas, scope == .cardRail {
-                let baseX = pendingWheelTargetX ?? clipView.bounds.minX
-                let nextX = min(max(baseX + delta, 0), maxX)
-                pendingWheelTargetX = nextX
-                wheelAnimationGeneration &+= 1
-                let generation = wheelAnimationGeneration
-                saveCardRailOffsetIfNeeded(nextX)
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.12
-                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    clipView.animator().setBoundsOrigin(NSPoint(x: nextX, y: clipView.bounds.minY))
-                } completionHandler: { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.wheelAnimationGeneration == generation else {
-                            return
-                        }
-                        self.pendingWheelTargetX = nil
-                        scrollView.reflectScrolledClipView(clipView)
+            HistoryCardRailScrollView.applyHorizontalWheelDelta(
+                scrollingDeltaY: event.scrollingDeltaY,
+                hasPreciseScrollingDeltas: event.hasPreciseScrollingDeltas,
+                in: scrollView,
+                allowsSmoothStepAnimation: scope == .cardRail,
+                pendingTargetX: &pendingWheelTargetX,
+                animationGeneration: &wheelAnimationGeneration,
+                onSaveTargetOffset: { [weak self] nextX in
+                    self?.saveCardRailOffsetIfNeeded(nextX)
+                },
+                onStepCompleted: { [weak self] generation in
+                    guard let self, self.wheelAnimationGeneration == generation else {
+                        return
                     }
+                    self.pendingWheelTargetX = nil
                 }
-            } else {
-                pendingWheelTargetX = nil
-                wheelAnimationGeneration &+= 1
-                let nextX = min(max(clipView.bounds.minX + delta, 0), maxX)
-                clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.minY))
-                scrollView.reflectScrolledClipView(clipView)
-            }
+            )
             return true
         }
 

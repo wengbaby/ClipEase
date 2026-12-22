@@ -34,6 +34,7 @@ enum KeyCode {
     static let leftArrow: UInt16 = 123
     static let rightArrow: UInt16 = 124
     static let downArrow: UInt16 = 125
+    static let upArrow: UInt16 = 126
     static let one: UInt16 = 18
     static let two: UInt16 = 19
     static let three: UInt16 = 20

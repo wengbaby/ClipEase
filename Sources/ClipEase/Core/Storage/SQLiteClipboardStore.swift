@@ -792,12 +792,13 @@ struct SQLiteClipboardStore: ClipboardHistoryRepository {
                 """
             ) == 1
             let pinyinMetaExists = SQLiteSchemaManager.hasPinyinMetaTable(in: database)
-            let pinyinFTSExists = SQLiteSchemaManager.hasPinyinFTSTable(in: database)
+            let pinyinFTSReady = SQLiteSchemaManager.hasPinyinFTSTable(in: database)
+                || SQLiteSchemaManager.isPinyinTrigramMarkedUnavailable(in: database)
             guard userVersion == Self.currentSchemaVersion,
                   measuredIndexExists,
                   cjkTableExists,
                   pinyinMetaExists,
-                  pinyinFTSExists else {
+                  pinyinFTSReady else {
                 database.close()
                 return nil
             }
@@ -992,24 +993,6 @@ struct SQLiteClipboardStore: ClipboardHistoryRepository {
 
     private func databaseSidecarURLs() -> [URL] {
         SQLiteBackupManager.databaseFileURLs(for: databaseURL)
-    }
-
-    private func deleteHistoryStorageDirectories() throws {
-        let liveStoreURL = try ClipEaseStoragePaths.sqliteStoreURL(fileManager: fileManager)
-        guard databaseURL.standardizedFileURL == liveStoreURL.standardizedFileURL else {
-            return
-        }
-
-        let directoryURLs = try [
-            ClipEaseStoragePaths.imagesDirectory(fileManager: fileManager),
-            ClipEaseStoragePaths.thumbnailsDirectory(fileManager: fileManager),
-            ClipEaseStoragePaths.richTextsDirectory(fileManager: fileManager),
-            ClipEaseStoragePaths.appIconsDirectory(fileManager: fileManager)
-        ]
-
-        for directoryURL in directoryURLs where fileManager.fileExists(atPath: directoryURL.path) {
-            try fileManager.removeItem(at: directoryURL)
-        }
     }
 
     private func migrateLegacyDatabase(from userVersion: Int) throws {

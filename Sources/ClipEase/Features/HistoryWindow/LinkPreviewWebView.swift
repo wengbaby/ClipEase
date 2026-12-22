@@ -8,8 +8,8 @@ enum LinkPreviewNavigationDecision: Equatable {
 
 enum LinkPreviewNavigationPolicy {
     static func decision(for url: URL?) -> LinkPreviewNavigationDecision {
-        guard let scheme = url?.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+        guard let url,
+              LinkMetadataNetworkPolicy.allowsHostOrIPLiteral(url) else {
             return .cancel
         }
         return .allow
@@ -201,17 +201,23 @@ struct LinkPreviewWebView: NSViewRepresentable {
         )
         private var currentNavigationURL: URL?
         private var isDismantled = false
+        private let networkPolicy: LinkMetadataNetworkPolicy
+        private var preflightTask: Task<Void, Never>?
 
         init(
             onLoadingStateChange: @escaping (Bool) -> Void,
             onLoadFailure: @escaping (String?) -> Void,
             stopLoading: @escaping StopLoading = { $0.stopLoading() },
-            navigationLifecycle: LinkPreviewNavigationLifecycle<ObjectIdentifier> = .init()
+            navigationLifecycle: LinkPreviewNavigationLifecycle<ObjectIdentifier> = .init(),
+            networkPolicy: LinkMetadataNetworkPolicy = LinkMetadataNetworkPolicy(
+                resolver: SystemLinkMetadataAddressResolver()
+            )
         ) {
             self.onLoadingStateChange = onLoadingStateChange
             self.onLoadFailure = onLoadFailure
             self.stopLoading = stopLoading
             self.navigationLifecycle = navigationLifecycle
+            self.networkPolicy = networkPolicy
         }
 
         func updateCallbacks(
@@ -231,6 +237,8 @@ struct LinkPreviewWebView: NSViewRepresentable {
                 return
             }
 
+            preflightTask?.cancel()
+            preflightTask = nil
             if loadedURL != nil {
                 stopLoading(webView)
             }
@@ -247,7 +255,7 @@ struct LinkPreviewWebView: NSViewRepresentable {
             guard LinkPreviewNavigationPolicy.decision(for: url) == .allow else {
                 navigationLifecycle.cancel()
                 onLoadingStateChange(false)
-                onLoadFailure(L("不支持此链接预览"))
+                onLoadFailure(L("出于安全原因，已禁止预览本地或内网链接"))
                 return
             }
 
@@ -256,17 +264,35 @@ struct LinkPreviewWebView: NSViewRepresentable {
             }
             onLoadingStateChange(true)
             onLoadFailure(nil)
-            guard let navigation = webView.load(URLRequest(url: url)) else {
-                navigationLifecycle.cancel()
-                onLoadingStateChange(false)
-                onLoadFailure(L("无法加载链接预览"))
-                return
-            }
-            if navigationLifecycle.associate(
-                ObjectIdentifier(navigation),
-                generation: generation
-            ) {
-                record(generation: generation, for: navigation)
+            let policy = networkPolicy
+            preflightTask = Task { @MainActor [weak self, weak webView] in
+                let isAllowed = await policy.allows(url)
+                guard let self,
+                      let webView,
+                      !Task.isCancelled,
+                      !self.isDismantled,
+                      self.loadedURL == url else {
+                    return
+                }
+                self.preflightTask = nil
+                guard isAllowed else {
+                    self.navigationLifecycle.cancel()
+                    self.onLoadingStateChange(false)
+                    self.onLoadFailure(L("出于安全原因，已禁止预览本地或内网链接"))
+                    return
+                }
+                guard let navigation = webView.load(URLRequest(url: url)) else {
+                    self.navigationLifecycle.cancel()
+                    self.onLoadingStateChange(false)
+                    self.onLoadFailure(L("无法加载链接预览"))
+                    return
+                }
+                if self.navigationLifecycle.associate(
+                    ObjectIdentifier(navigation),
+                    generation: generation
+                ) {
+                    self.record(generation: generation, for: navigation)
+                }
             }
         }
 
@@ -379,6 +405,8 @@ struct LinkPreviewWebView: NSViewRepresentable {
                 return
             }
             isDismantled = true
+            preflightTask?.cancel()
+            preflightTask = nil
             navigationLifecycle.dismantle()
             stopLoading(webView)
             loadedURL = nil

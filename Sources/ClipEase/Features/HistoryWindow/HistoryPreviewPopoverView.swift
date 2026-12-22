@@ -102,7 +102,15 @@ struct HistoryPreviewPopoverView: View {
     var onRetryOCR: (() -> Void)? = nil
     @ObservedObject private var appearanceSettings = AppearanceSettings.shared
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedFileReferenceID: ClipboardFileReference.ID?
+
+    private var motionSpec: HistoryMotionSpec {
+        HistoryMotionSpec.resolve(
+            style: appearanceSettings.motionStyle,
+            reduceMotion: reduceMotion
+        )
+    }
     @State private var isOCRHighlightEnabled = false
     @State private var isLinkPreviewLoading = false
     @State private var linkPreviewError: String?
@@ -125,6 +133,7 @@ struct HistoryPreviewPopoverView: View {
                     Spacer(minLength: 0)
                 }
                 .frame(width: size.width, height: 14, alignment: .leading)
+                .animation(motionSpec.previewArrowAnimation, value: arrowX)
             }
         }
         .frame(width: size.width, height: size.height + (showsArrow ? 14 : 0), alignment: .topLeading)
@@ -141,8 +150,12 @@ struct HistoryPreviewPopoverView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
                 .id(previewContentTransitionID)
-                .transition(.opacity.combined(with: .scale(scale: 0.992)))
-                .animation(.easeOut(duration: 0.14), value: previewContentTransitionID)
+                .transition(
+                    motionSpec.allowsSpatialMotion
+                        ? .opacity.combined(with: .scale(scale: 0.992))
+                        : .opacity
+                )
+                .animation(.easeOut(duration: motionSpec.previewContentFadeDuration), value: previewContentTransitionID)
 
             Divider()
 
@@ -152,7 +165,6 @@ struct HistoryPreviewPopoverView: View {
         .frame(width: size.width, height: size.height)
         .background { previewSurface }
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .transition(.opacity.combined(with: .scale(scale: 0.985)))
     }
 
     @ViewBuilder
@@ -273,7 +285,7 @@ struct HistoryPreviewPopoverView: View {
                             onRetryOCR()
                         }
                         .font(.system(size: 11, weight: .semibold))
-                        .buttonStyle(PreviewBadgeButtonStyle())
+                        .historyInteractiveControlStyle(.previewBadge)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(
@@ -311,7 +323,7 @@ struct HistoryPreviewPopoverView: View {
                             )
                             .foregroundStyle(.primary)
                         }
-                        .buttonStyle(PreviewBadgeButtonStyle())
+                        .historyInteractiveControlStyle(.previewBadge)
                         .fixedSize()
                     }
                 }
@@ -353,7 +365,7 @@ struct HistoryPreviewPopoverView: View {
                     .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
             )
         }
-        .buttonStyle(PreviewBadgeButtonStyle())
+        .historyInteractiveControlStyle(.previewBadge)
         .help(safeURL != nil ? L("点击打开，右键复制或分享") : L("点击复制"))
         .contextMenu {
             if let safeURL {
@@ -458,6 +470,8 @@ struct HistoryPreviewPopoverView: View {
             return L("PDF 超过 25 页，已跳过识别")
         case .pdfByteLimit:
             return L("PDF 超过 50MB，已跳过识别")
+        case .pdfEncrypted:
+            return L("PDF 已加密，已跳过识别")
         case .imageByteLimit:
             return L("图片超过 32MB，已跳过识别")
         case .imagePixelLimit:
@@ -496,7 +510,7 @@ struct HistoryPreviewPopoverView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
-            .buttonStyle(PreviewIconButtonStyle())
+            .historyInteractiveControlStyle(.previewIcon)
 
             ZStack(alignment: .leading) {
                 PreviewHeaderDragRegion(onDragStarted: onDetachDrag)
@@ -521,7 +535,7 @@ struct HistoryPreviewPopoverView: View {
                 Image(systemName: "doc.on.doc")
                     .font(.system(size: 15, weight: .medium))
             }
-            .buttonStyle(PreviewIconButtonStyle())
+            .historyInteractiveControlStyle(.previewIcon)
             .help(L("复制"))
 
             if item.type != .text {
@@ -613,7 +627,7 @@ struct HistoryPreviewPopoverView: View {
                         .background(Color.black.opacity(0.62))
                         .clipShape(Circle())
                 }
-                .buttonStyle(PreviewIconButtonStyle())
+                .historyInteractiveControlStyle(.previewIcon)
                 .padding(12)
             }
         case .image:
@@ -692,7 +706,7 @@ struct HistoryPreviewPopoverView: View {
                         .background(Color.black.opacity(0.62))
                         .clipShape(Circle())
                 }
-                .buttonStyle(PreviewIconButtonStyle())
+                .historyInteractiveControlStyle(.previewIcon)
                 .help(L("识别文字"))
             }
         }
@@ -903,7 +917,7 @@ struct HistoryPreviewPopoverView: View {
                                 isSelected: selectedFileReferenceID == reference.id
                             )
                         }
-                        .buttonStyle(PreviewFileReferenceButtonStyle())
+                        .historyInteractiveControlStyle(.previewFileRow)
                     }
                 }
             }
@@ -1278,38 +1292,6 @@ private enum FilePreviewKind {
     case quickLook
 }
 
-private struct PreviewIconButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        PreviewIconButtonBody(configuration: configuration)
-    }
-}
-
-private struct PreviewIconButtonBody: View {
-    let configuration: PreviewIconButtonStyle.Configuration
-    @State private var isHovered = false
-
-    var body: some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.985 : (isHovered ? 1.01 : 1))
-            .overlay {
-                Circle()
-                    .fill(Color.white.opacity(configuration.isPressed ? 0.14 : (isHovered ? 0.08 : 0)))
-                    .allowsHitTesting(false)
-            }
-            .onHover { hovering in
-                isHovered = hovering
-            }
-            .animation(.easeOut(duration: 0.10), value: isHovered)
-            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
-    }
-}
-
-private struct PreviewBadgeButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        PreviewBadgeButtonBody(configuration: configuration)
-    }
-}
-
 @MainActor
 private enum PreviewSharingPickerPresenter {
     static func present(item: Any) {
@@ -1325,52 +1307,6 @@ private enum PreviewSharingPickerPresenter {
         let point = contentView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
         let anchorRect = NSRect(x: point.x, y: point.y, width: 1, height: 1)
         picker.show(relativeTo: anchorRect, of: contentView, preferredEdge: .minY)
-    }
-}
-
-private struct PreviewBadgeButtonBody: View {
-    let configuration: PreviewBadgeButtonStyle.Configuration
-    @State private var isHovered = false
-
-    var body: some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.985 : (isHovered ? 1.01 : 1))
-            .overlay {
-                Capsule()
-                    .fill(Color.primary.opacity(configuration.isPressed ? 0.14 : (isHovered ? 0.08 : 0)))
-                    .allowsHitTesting(false)
-            }
-            .onHover { hovering in
-                isHovered = hovering
-            }
-            .animation(.easeOut(duration: 0.10), value: isHovered)
-            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
-    }
-}
-
-private struct PreviewFileReferenceButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        PreviewFileReferenceButtonBody(configuration: configuration)
-    }
-}
-
-private struct PreviewFileReferenceButtonBody: View {
-    let configuration: PreviewFileReferenceButtonStyle.Configuration
-    @State private var isHovered = false
-
-    var body: some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.992 : 1, anchor: .center)
-            .overlay {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.white.opacity(configuration.isPressed ? 0.10 : (isHovered ? 0.06 : 0)))
-                    .allowsHitTesting(false)
-            }
-            .onHover { hovering in
-                isHovered = hovering
-            }
-            .animation(.easeOut(duration: 0.10), value: isHovered)
-            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
     }
 }
 
@@ -1416,7 +1352,18 @@ private struct FilePDFPreviewView: NSViewRepresentable {
         @MainActor
         func loadDocument(from url: URL, into view: PDFView) {
             loadTask?.cancel()
+            let decodeTask = Task.detached(priority: .userInitiated) {
+                guard !Task.isCancelled else {
+                    return LoadedPDFDocumentBox(document: nil)
+                }
+                return LoadedPDFDocumentBox(document: PDFDocument(url: url))
+            }
             loadTask = Task { @MainActor [weak self, weak view] in
+                let loaded = await withTaskCancellationHandler {
+                    await decodeTask.value
+                } onCancel: {
+                    decodeTask.cancel()
+                }
                 guard let self,
                       let view,
                       !Task.isCancelled,
@@ -1424,9 +1371,17 @@ private struct FilePDFPreviewView: NSViewRepresentable {
                     return
                 }
 
-                view.document = PDFDocument(url: url)
+                view.document = loaded.document
             }
         }
+    }
+}
+
+private final class LoadedPDFDocumentBox: @unchecked Sendable {
+    let document: PDFDocument?
+
+    init(document: PDFDocument?) {
+        self.document = document
     }
 }
 

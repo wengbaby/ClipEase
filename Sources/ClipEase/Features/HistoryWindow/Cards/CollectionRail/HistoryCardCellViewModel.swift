@@ -18,6 +18,9 @@ final class HistoryCardCellViewModel: ObservableObject {
     private(set) var visualState: HistoryCardVisualState
     private(set) var groupIconName: String?
     private(set) var groupColorHex: String?
+    private(set) var motionSpec: HistoryMotionSpec
+    private(set) var isReuseTransitionSuppressed: Bool = true
+    private var wasResetForReuse: Bool = true
 
     init() {
         let defaultEnvironment = HistoryGlassEnvironment(
@@ -39,6 +42,7 @@ final class HistoryCardCellViewModel: ObservableObject {
             renderPlan: HistoryGlassPolicy.resolve(role: .card, environment: defaultEnvironment),
             cardStyle: .liquidGlass
         )
+        self.motionSpec = HistoryMotionSpec.resolve(style: .springGlass, reduceMotion: false)
     }
 
     func update(
@@ -56,8 +60,11 @@ final class HistoryCardCellViewModel: ObservableObject {
         entranceSheenDuration: TimeInterval,
         visualState: HistoryCardVisualState,
         groupIconName: String?,
-        groupColorHex: String?
+        groupColorHex: String?,
+        motionSpec: HistoryMotionSpec = .resolve(style: .springGlass, reduceMotion: false)
     ) {
+        let isSwitchingItem = wasResetForReuse || self.item?.id != item.id
+        let nextSuppressTransition = isSwitchingItem
         let hasChanges = self.item != item
             || self.searchQuery != searchQuery
             || self.shortcutNumber != shortcutNumber
@@ -73,13 +80,17 @@ final class HistoryCardCellViewModel: ObservableObject {
             || self.visualState != visualState
             || self.groupIconName != groupIconName
             || self.groupColorHex != groupColorHex
+            || self.motionSpec != motionSpec
+            || self.isReuseTransitionSuppressed != nextSuppressTransition
 
         guard hasChanges else {
             return
         }
 
-        // 单次原子通知，消除 15 个 @Published 逐个触发多次 SwiftUI 重绘
+        // 单次原子通知，消除逐个属性触发多次 SwiftUI 重绘
         objectWillChange.send()
+        self.wasResetForReuse = false
+        self.isReuseTransitionSuppressed = nextSuppressTransition
         self.item = item
         self.searchQuery = searchQuery
         self.shortcutNumber = shortcutNumber
@@ -95,10 +106,13 @@ final class HistoryCardCellViewModel: ObservableObject {
         self.visualState = visualState
         self.groupIconName = groupIconName
         self.groupColorHex = groupColorHex
+        self.motionSpec = motionSpec
     }
 
     func resetForReuse() {
-        // 静默重置瞬态字段，不触发重绘；等待随后的 configureCell 一次性原子刷新
+        // 静默重置瞬态字段，不触发重绘；等待随后的 configureCell 一次性原子刷新并抑制跨卡过渡动画
+        wasResetForReuse = true
+        isReuseTransitionSuppressed = true
         isHovered = false
         isPressed = false
         isEnteringLatestItem = false

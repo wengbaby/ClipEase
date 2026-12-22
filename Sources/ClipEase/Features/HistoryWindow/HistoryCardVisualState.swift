@@ -43,14 +43,21 @@ struct HistoryCardPresentation: Equatable, Sendable {
 }
 
 enum HistoryCardPresentationPolicy {
-    static func resolve(_ state: HistoryCardVisualState) -> HistoryCardPresentation {
-        let supportsMotion = !state.environment.reduceMotion
+    static func resolve(
+        _ state: HistoryCardVisualState,
+        motionSpec: HistoryMotionSpec? = nil
+    ) -> HistoryCardPresentation {
+        let resolvedSpec = motionSpec ?? HistoryMotionSpec.resolve(
+            style: state.environment.prefersGlassMotion ? .springGlass : .minimalFade,
+            reduceMotion: state.environment.reduceMotion
+        )
+        let supportsMotion = !state.environment.reduceMotion && resolvedSpec.allowsSpatialMotion
         return HistoryCardPresentation(
-            scale: state.isPressed && supportsMotion ? state.renderPlan.tokens.pressScale : 1,
+            scale: state.isPressed && supportsMotion ? resolvedSpec.cardPressScale : 1,
             borderWidth: state.environment.increaseContrast ? 2 : 1,
             focusRingWidth: state.isKeyboardFocused ? max(state.renderPlan.tokens.focusRingWidth, 3) : 0,
             usesInnerFocusSeparator: state.isKeyboardFocused,
-            showsEntranceSheen: state.isEnteringLatestItem && supportsMotion
+            showsEntranceSheen: state.isEnteringLatestItem && supportsMotion && resolvedSpec.cardEntranceSheenDuration > 0
         )
     }
 }

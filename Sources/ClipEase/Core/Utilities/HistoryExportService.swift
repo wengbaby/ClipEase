@@ -15,6 +15,79 @@ struct BackupImportResult: Sendable {
     }
 }
 
+struct HistoryJSONImportResult: Sendable {
+    let items: [ClipboardItem]
+    let groups: [ClipboardGroup]
+}
+
+final class StagedBackupImport: @unchecked Sendable {
+    let result: BackupImportResult
+
+    private let lock = NSLock()
+    private let temporaryDirectory: URL
+    private let stagingImagesDirectory: URL
+    private let stagingRichTextsDirectory: URL
+    private let stagedImageFileNames: [String]
+    private let stagedRichTextFileNames: [String]
+    private var isFinalized = false
+
+    init(
+        result: BackupImportResult,
+        temporaryDirectory: URL,
+        stagingImagesDirectory: URL,
+        stagingRichTextsDirectory: URL,
+        stagedImageFileNames: [String],
+        stagedRichTextFileNames: [String]
+    ) {
+        self.result = result
+        self.temporaryDirectory = temporaryDirectory
+        self.stagingImagesDirectory = stagingImagesDirectory
+        self.stagingRichTextsDirectory = stagingRichTextsDirectory
+        self.stagedImageFileNames = stagedImageFileNames
+        self.stagedRichTextFileNames = stagedRichTextFileNames
+    }
+
+    deinit {
+        discard()
+    }
+
+    func commitAttachments() throws {
+        let shouldCommit = lock.withLock { () -> Bool in
+            guard !isFinalized else {
+                return false
+            }
+            isFinalized = true
+            return true
+        }
+        guard shouldCommit else {
+            return
+        }
+        defer {
+            try? FileManager.default.removeItem(at: temporaryDirectory)
+        }
+        try HistoryExportService.commitStagedAttachments(
+            stagedImageFileNames: stagedImageFileNames,
+            stagedRichTextFileNames: stagedRichTextFileNames,
+            stagingImagesDirectory: stagingImagesDirectory,
+            stagingRichTextsDirectory: stagingRichTextsDirectory
+        )
+    }
+
+    func discard() {
+        let shouldCleanup = lock.withLock { () -> Bool in
+            guard !isFinalized else {
+                return false
+            }
+            isFinalized = true
+            return true
+        }
+        guard shouldCleanup else {
+            return
+        }
+        try? FileManager.default.removeItem(at: temporaryDirectory)
+    }
+}
+
 enum HistoryExportError: LocalizedError {
     case missingSQLiteBackup
     case incompatibleSQLiteBackupSchema(Int)
@@ -121,30 +194,45 @@ enum HistoryExportService {
     }
 
     static func importItems(from url: URL) throws -> [ClipboardItem] {
+        try importSnapshot(from: url).items
+    }
+
+    static func importSnapshot(from url: URL) throws -> HistoryJSONImportResult {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
         let data = try Data(contentsOf: url)
         if let export = try? decoder.decode(HistoryExport.self, from: data) {
-            return export.items.compactMap(\.clipboardItem)
+            return HistoryJSONImportResult(
+                items: export.items.compactMap(\.clipboardItem),
+                groups: (export.groups ?? []).map(\.clipboardGroup)
+            )
         }
 
-        return try decoder
+        let items = try decoder
             .decode([ExportedClipboardItem].self, from: data)
             .compactMap(\.clipboardItem)
+        return HistoryJSONImportResult(items: items, groups: [])
     }
 
-    static func importBackup(from url: URL) throws -> BackupImportResult {
+    static func prepareBackupImport(from url: URL) throws -> StagedBackupImport {
         let sqliteURL = url.appendingPathComponent(backupSQLiteFileName)
         if FileManager.default.fileExists(atPath: sqliteURL.path) {
-            return try importSQLiteBackup(from: url, sqliteURL: sqliteURL)
+            return try prepareSQLiteBackupImport(from: url, sqliteURL: sqliteURL)
         }
 
         throw HistoryExportError.missingSQLiteBackup
     }
 
-    private static func exportSQLiteBackup(items: [ClipboardItem], to url: URL) throws {
-        try exportSQLiteBackup(items: items, groups: [], to: url)
+    static func importBackup(from url: URL) throws -> BackupImportResult {
+        let staged = try prepareBackupImport(from: url)
+        do {
+            try staged.commitAttachments()
+            return staged.result
+        } catch {
+            staged.discard()
+            throw error
+        }
     }
 
     private static func exportSQLiteBackup(items: [ClipboardItem], groups: [ClipboardGroup], to url: URL) throws {
@@ -152,50 +240,55 @@ enum HistoryExportService {
         try store.replaceAllItems(with: items, groups: groups)
     }
 
-    private static func importSQLiteBackup(from backupURL: URL, sqliteURL: URL) throws -> BackupImportResult {
+    private static func prepareSQLiteBackupImport(from backupURL: URL, sqliteURL: URL) throws -> StagedBackupImport {
         let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("clipease-backup-import-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
 
-        let temporarySQLiteURL = temporaryDirectory.appendingPathComponent(backupSQLiteFileName)
-        try copySQLiteBackupFiles(from: sqliteURL, to: temporarySQLiteURL)
-        try validateBackupSchemaVersion(at: temporarySQLiteURL)
+        do {
+            let temporarySQLiteURL = temporaryDirectory.appendingPathComponent(backupSQLiteFileName)
+            try copySQLiteBackupFiles(from: sqliteURL, to: temporarySQLiteURL)
+            try validateBackupSchemaVersion(at: temporarySQLiteURL)
 
-        let store = SQLiteClipboardStore(databaseURL: temporarySQLiteURL)
-        let snapshot = try store.loadSnapshot()
-        let items = snapshot.items
-        var missingAttachmentCount = 0
-        let stagingImagesDirectory = temporaryDirectory.appendingPathComponent("staging-\(backupImagesDirectoryName)", isDirectory: true)
-        let stagingRichTextsDirectory = temporaryDirectory.appendingPathComponent("staging-\(backupRichTextsDirectoryName)", isDirectory: true)
-        var stagedImageFileNames: [String] = []
-        var stagedRichTextFileNames: [String] = []
+            let store = SQLiteClipboardStore(databaseURL: temporarySQLiteURL)
+            let snapshot = try store.loadSnapshot()
+            let items = snapshot.items
+            var missingAttachmentCount = 0
+            let stagingImagesDirectory = temporaryDirectory.appendingPathComponent("staging-\(backupImagesDirectoryName)", isDirectory: true)
+            let stagingRichTextsDirectory = temporaryDirectory.appendingPathComponent("staging-\(backupRichTextsDirectoryName)", isDirectory: true)
+            var stagedImageFileNames: [String] = []
+            var stagedRichTextFileNames: [String] = []
 
-        let restoredItems = try items.compactMap { item throws -> ClipboardItem? in
-            try stageBackupAttachments(
-                for: item,
-                backupURL: backupURL,
+            let restoredItems = try items.compactMap { item throws -> ClipboardItem? in
+                try stageBackupAttachments(
+                    for: item,
+                    backupURL: backupURL,
+                    stagingImagesDirectory: stagingImagesDirectory,
+                    stagingRichTextsDirectory: stagingRichTextsDirectory,
+                    stagedImageFileNames: &stagedImageFileNames,
+                    stagedRichTextFileNames: &stagedRichTextFileNames,
+                    missingAttachmentCount: &missingAttachmentCount
+                )
+            }
+
+            let result = BackupImportResult(
+                items: restoredItems,
+                groups: snapshot.groups,
+                totalItems: items.count,
+                missingAttachmentCount: missingAttachmentCount
+            )
+            return StagedBackupImport(
+                result: result,
+                temporaryDirectory: temporaryDirectory,
                 stagingImagesDirectory: stagingImagesDirectory,
                 stagingRichTextsDirectory: stagingRichTextsDirectory,
-                stagedImageFileNames: &stagedImageFileNames,
-                stagedRichTextFileNames: &stagedRichTextFileNames,
-                missingAttachmentCount: &missingAttachmentCount
+                stagedImageFileNames: stagedImageFileNames,
+                stagedRichTextFileNames: stagedRichTextFileNames
             )
+        } catch {
+            try? FileManager.default.removeItem(at: temporaryDirectory)
+            throw error
         }
-
-        try commitStagedAttachments(
-            stagedImageFileNames: stagedImageFileNames,
-            stagedRichTextFileNames: stagedRichTextFileNames,
-            stagingImagesDirectory: stagingImagesDirectory,
-            stagingRichTextsDirectory: stagingRichTextsDirectory
-        )
-
-        return BackupImportResult(
-            items: restoredItems,
-            groups: snapshot.groups,
-            totalItems: items.count,
-            missingAttachmentCount: missingAttachmentCount
-        )
     }
 
     private static func copySQLiteBackupFiles(from sourceURL: URL, to destinationURL: URL) throws {
@@ -368,7 +461,7 @@ enum HistoryExportService {
         }
     }
 
-    private static func commitStagedAttachments(
+    fileprivate static func commitStagedAttachments(
         stagedImageFileNames: [String],
         stagedRichTextFileNames: [String],
         stagingImagesDirectory: URL,
@@ -459,66 +552,6 @@ enum HistoryExportService {
         ".\(fileName).raw.html"
     }
 
-    fileprivate static func restoreBackupImageAttachment(
-        fileName: String,
-        backupURL: URL,
-        missingAttachmentCount: inout Int
-    ) throws -> Bool {
-        let backupImagesDirectory = backupURL.appendingPathComponent(backupImagesDirectoryName, isDirectory: true)
-        let liveImagesDirectory = try ClipEaseStoragePaths.imagesDirectory()
-        guard try validateBackupAttachmentDirectory(backupImagesDirectory) else {
-            missingAttachmentCount += 1
-            return false
-        }
-
-        let backupImageURL = try backupAttachmentFileURL(fileName: fileName, in: backupImagesDirectory)
-        let liveImageURL = try backupAttachmentFileURL(fileName: fileName, in: liveImagesDirectory)
-        guard FileManager.default.fileExists(atPath: backupImageURL.path) else {
-            missingAttachmentCount += 1
-            return false
-        }
-
-        try validateLiveAttachmentDirectory(liveImagesDirectory)
-        try restoreAttachment(
-            from: backupImageURL,
-            sourceDirectoryURL: backupImagesDirectory,
-            to: liveImageURL,
-            destinationDirectoryURL: liveImagesDirectory,
-            fileName: fileName
-        )
-        return true
-    }
-
-    fileprivate static func restoreBackupRichTextAttachment(
-        fileName: String,
-        backupURL: URL,
-        missingAttachmentCount: inout Int
-    ) throws -> Bool {
-        let backupRichTextsDirectory = backupURL.appendingPathComponent(backupRichTextsDirectoryName, isDirectory: true)
-        let liveRichTextsDirectory = try ClipEaseStoragePaths.richTextsDirectory()
-        guard try validateBackupAttachmentDirectory(backupRichTextsDirectory) else {
-            missingAttachmentCount += 1
-            return false
-        }
-
-        let backupRichTextURL = try backupAttachmentFileURL(fileName: fileName, in: backupRichTextsDirectory)
-        let liveRichTextURL = try backupAttachmentFileURL(fileName: fileName, in: liveRichTextsDirectory)
-        guard FileManager.default.fileExists(atPath: backupRichTextURL.path) else {
-            missingAttachmentCount += 1
-            return false
-        }
-
-        try validateLiveAttachmentDirectory(liveRichTextsDirectory)
-        try restoreAttachment(
-            from: backupRichTextURL,
-            sourceDirectoryURL: backupRichTextsDirectory,
-            to: liveRichTextURL,
-            destinationDirectoryURL: liveRichTextsDirectory,
-            fileName: fileName
-        )
-        return true
-    }
-
     private static func backupAttachmentFileURL(fileName: String, in directoryURL: URL) throws -> URL {
         do {
             return try ClipEaseStoragePaths.attachmentFileURL(fileName: fileName, in: directoryURL)
@@ -561,31 +594,6 @@ enum HistoryExportService {
         } catch {
             throw HistoryExportError.invalidBackupAttachmentDirectory(directoryURL.lastPathComponent)
         }
-    }
-
-    fileprivate static func restoreAttachment(
-        from sourceURL: URL,
-        sourceDirectoryURL: URL,
-        to destinationURL: URL,
-        destinationDirectoryURL: URL,
-        fileName: String
-    ) throws {
-        let fileManager = FileManager.default
-        try validateAttachmentURL(sourceURL, isInside: sourceDirectoryURL, fileName: fileName)
-        try validateAttachmentURL(destinationURL, isInside: destinationDirectoryURL, fileName: fileName)
-        try validateBackupAttachmentFileIsRegular(sourceURL, fileName: fileName)
-        try fileManager.createDirectory(
-            at: destinationURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try validateLiveAttachmentDirectory(destinationDirectoryURL)
-        try validateAttachmentURL(destinationURL, isInside: destinationDirectoryURL, fileName: fileName)
-
-        if fileManager.fileExists(atPath: destinationURL.path) {
-            return
-        }
-
-        try fileManager.copyItem(at: sourceURL, to: destinationURL)
     }
 
     private static func validateBackupAttachmentFileIsRegular(_ url: URL, fileName: String) throws {
@@ -705,6 +713,34 @@ private struct ExportedClipboardItem: Codable {
     let ocrURLs: [String]
     let ocrUpdatedAt: Date?
 
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.type = try container.decode(String.self, forKey: .type)
+        self.text = try container.decode(String.self, forKey: .text)
+        self.urlString = try container.decodeIfPresent(String.self, forKey: .urlString)
+        self.linkTitle = try container.decodeIfPresent(String.self, forKey: .linkTitle)
+        self.linkSubtitle = try container.decodeIfPresent(String.self, forKey: .linkSubtitle)
+        self.imageFileName = try container.decodeIfPresent(String.self, forKey: .imageFileName)
+        self.imageWidth = try container.decodeIfPresent(Int.self, forKey: .imageWidth)
+        self.imageHeight = try container.decodeIfPresent(Int.self, forKey: .imageHeight)
+        self.richTextFileName = try container.decodeIfPresent(String.self, forKey: .richTextFileName)
+        self.fileReferences = try container.decodeIfPresent([ExportedClipboardFileReference].self, forKey: .fileReferences)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.sourceAppName = try container.decode(String.self, forKey: .sourceAppName)
+        self.sourceBundleID = try container.decodeIfPresent(String.self, forKey: .sourceBundleID)
+        self.isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        self.pinnedAt = try container.decodeIfPresent(Date.self, forKey: .pinnedAt)
+        self.groupID = try container.decodeIfPresent(UUID.self, forKey: .groupID)
+        self.groupedAt = try container.decodeIfPresent(Date.self, forKey: .groupedAt)
+        self.ocrStatus = try container.decodeIfPresent(ClipboardOCRStatus.self, forKey: .ocrStatus) ?? .none
+        self.ocrText = try container.decodeIfPresent(String.self, forKey: .ocrText) ?? ""
+        self.ocrEmails = try container.decodeIfPresent([String].self, forKey: .ocrEmails) ?? []
+        self.ocrPhoneNumbers = try container.decodeIfPresent([String].self, forKey: .ocrPhoneNumbers) ?? []
+        self.ocrURLs = try container.decodeIfPresent([String].self, forKey: .ocrURLs) ?? []
+        self.ocrUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .ocrUpdatedAt)
+    }
+
     init(_ item: ClipboardItem) {
         self.id = item.id
         self.type = item.type.rawValue
@@ -733,15 +769,19 @@ private struct ExportedClipboardItem: Codable {
     }
 
     var clipboardItem: ClipboardItem? {
-        switch ClipboardItemType(rawValue: type) ?? .text {
+        let resolvedType = ClipboardItemType(rawValue: type) ?? .text
+        switch resolvedType {
         case .image:
             return nil
         case .text, .link, .color, .file:
+            let safeURL: URL? = resolvedType == .link
+                ? URLParser.safeExternalHTTPURL(from: urlString)
+                : URLParser.safeExternalHTTPURL(from: urlString)
             return ClipboardItem(
                 id: id,
-                type: ClipboardItemType(rawValue: type) ?? .text,
+                type: resolvedType,
                 text: text,
-                url: urlString.flatMap(URL.init(string:)),
+                url: safeURL,
                 linkTitle: linkTitle,
                 linkSubtitle: linkSubtitle,
                 imageFileName: nil,
@@ -760,108 +800,12 @@ private struct ExportedClipboardItem: Codable {
                 pinnedAt: pinnedAt,
                 groupID: groupID,
                 groupedAt: groupedAt,
-                ocrStatus: .none,
-                ocrText: "",
-                ocrEmails: [],
-                ocrPhoneNumbers: [],
-                ocrURLs: [],
-                ocrUpdatedAt: nil
-            )
-        }
-    }
-
-    func clipboardItemForBackupImport(
-        backupURL: URL,
-        missingAttachmentCount: inout Int
-    ) throws -> ClipboardItem? {
-        let itemType = ClipboardItemType(rawValue: type) ?? .text
-        switch itemType {
-        case .image:
-            guard let imageFileName,
-                  let imageWidth,
-                  let imageHeight else {
-                return nil
-            }
-
-            guard try HistoryExportService.restoreBackupImageAttachment(
-                fileName: imageFileName,
-                backupURL: backupURL,
-                missingAttachmentCount: &missingAttachmentCount
-            ) else {
-                return nil
-            }
-
-            return ClipboardItem(
-                id: id,
-                type: .image,
-                text: text,
-                url: nil,
-                linkTitle: linkTitle,
-                linkSubtitle: linkSubtitle,
-                imageFileName: imageFileName,
-                imageWidth: imageWidth,
-                imageHeight: imageHeight,
-                imageHash: nil,
-                richTextFileName: nil,
-                fileReferences: [],
-                createdAt: createdAt,
-                sourceAppName: sourceAppName,
-                sourceBundleID: sourceBundleID,
-                iconName: "photo",
-                iconFileName: nil,
-                headerColorHex: "#0A84FF",
-                isPinned: isPinned,
-                pinnedAt: pinnedAt,
-                groupID: groupID,
-                groupedAt: groupedAt,
-                ocrStatus: .none,
-                ocrText: "",
-                ocrEmails: [],
-                ocrPhoneNumbers: [],
-                ocrURLs: [],
-                ocrUpdatedAt: nil
-            )
-        case .text, .link, .color, .file:
-            var restoredRichTextFileName: String?
-            if let richTextFileName {
-                if try HistoryExportService.restoreBackupRichTextAttachment(
-                    fileName: richTextFileName,
-                    backupURL: backupURL,
-                    missingAttachmentCount: &missingAttachmentCount
-                ) {
-                    restoredRichTextFileName = richTextFileName
-                }
-            }
-
-            return ClipboardItem(
-                id: id,
-                type: itemType,
-                text: text,
-                url: urlString.flatMap(URL.init(string:)),
-                linkTitle: linkTitle,
-                linkSubtitle: linkSubtitle,
-                imageFileName: nil,
-                imageWidth: nil,
-                imageHeight: nil,
-                imageHash: nil,
-                richTextFileName: restoredRichTextFileName,
-                fileReferences: restoredFileReferences(itemID: id),
-                createdAt: createdAt,
-                sourceAppName: sourceAppName,
-                sourceBundleID: sourceBundleID,
-                iconName: "doc.on.clipboard",
-                iconFileName: nil,
-                headerColorHex: "#0A84FF",
-                isPinned: isPinned,
-                pinnedAt: pinnedAt,
-                groupID: groupID,
-                groupedAt: groupedAt,
-                ocrStatus: .none,
-                ocrText: "",
-                ocrEmails: [],
-                ocrPhoneNumbers: [],
-                ocrURLs: [],
-                ocrUpdatedAt: nil
+                ocrStatus: ocrStatus,
+                ocrText: ocrText,
+                ocrEmails: ocrEmails,
+                ocrPhoneNumbers: ocrPhoneNumbers,
+                ocrURLs: ocrURLs,
+                ocrUpdatedAt: ocrUpdatedAt
             )
         }
     }

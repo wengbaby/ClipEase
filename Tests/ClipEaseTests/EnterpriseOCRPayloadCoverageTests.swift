@@ -120,6 +120,37 @@ struct EnterpriseOCRPayloadCoverageTests {
         }
         cancelledTask.cancel()
         #expect(await cancelledTask.value == .failed(.recognitionFailed))
+
+        let encryptedURL = try writeFile(
+            makeEncryptedTestPDF(text: "secret"),
+            named: "encrypted.pdf",
+            in: context.rootURL
+        )
+        #expect(
+            await service.recognizePDFResult(at: encryptedURL)
+                == .skipped(.pdfEncrypted)
+        )
+    }
+
+    @Test func htmlPlainTextExtractorSupportsUTF16AndGB18030Fallback() throws {
+        let utf16HTML = "<p>Hello &amp; <b>中文</b></p><div>第二行</div>"
+        let utf16Data = try #require(utf16HTML.data(using: .utf16))
+        #expect(
+            ClipboardPayloadImporter.extractPlainText(fromHTMLData: utf16Data)
+                == "Hello & 中文\n第二行"
+        )
+
+        let gbEncoding = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+        let gbHTML = "<div><script>bad()</script>你好世界&nbsp;测试</div>"
+        let gbData = try #require(gbHTML.data(using: gbEncoding))
+        #expect(
+            ClipboardPayloadImporter.extractPlainText(fromHTMLData: gbData)
+                == "你好世界 测试"
+        )
     }
 
     @Test func ocrTimeoutReturnsValueTimeoutAndPreinstalledCancellation() async {
@@ -1186,6 +1217,32 @@ struct EnterpriseOCRPayloadCoverageTests {
         try handle.write(contentsOf: tail)
         try handle.close()
         return url
+    }
+
+    private func makeEncryptedTestPDF(text: String) throws -> Data {
+        let data = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let auxiliaryInfo: [CFString: Any] = [
+            kCGPDFContextUserPassword: "user-secret",
+            kCGPDFContextOwnerPassword: "owner-secret"
+        ]
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let context = CGContext(
+                consumer: consumer,
+                mediaBox: &mediaBox,
+                auxiliaryInfo as CFDictionary
+              ) else {
+            throw EnterpriseCoverageFixtureError.pdfEncodingFailed
+        }
+        context.beginPDFPage(nil)
+        let graphicsContext = NSGraphicsContext(cgContext: context, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphicsContext
+        NSAttributedString(string: text).draw(in: CGRect(x: 36, y: 680, width: 300, height: 40))
+        NSGraphicsContext.restoreGraphicsState()
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
     }
 
     private func makeNativeTextPDF(text: String) throws -> Data {

@@ -48,6 +48,7 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
     private let groups: [ClipboardGroup]
     private var selectedGroupID: ClipboardGroup.ID?
     private let onCreate: (Data, String, ClipboardGroup.ID?) async throws -> ClipboardItem?
+    private let onCreatePlainText: ((String, ClipboardGroup.ID?) -> ClipboardItem?)?
     private let onSaveEdit: ((ClipboardItem.ID, String) -> ClipboardItem?)?
     private let mode: Mode
     private let panel: RichTextEditorWindow
@@ -91,6 +92,7 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
         selectedGroupID: ClipboardGroup.ID? = nil,
         mode: Mode = .create,
         onCreate: @escaping (Data, String, ClipboardGroup.ID?) async throws -> ClipboardItem? = { _, _, _ in nil },
+        onCreatePlainText: ((String, ClipboardGroup.ID?) -> ClipboardItem?)? = nil,
         onSaveEdit: ((ClipboardItem.ID, String) -> ClipboardItem?)? = nil,
         richTextDataProvider: ((ClipboardItem) -> Data?)? = nil,
         onSaveRichTextEdit: ((ClipboardItem.ID, Data, String) async throws -> ClipboardItem?)? = nil,
@@ -99,6 +101,7 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
         self.groups = groups
         self.selectedGroupID = groups.contains(where: { $0.id == selectedGroupID }) ? selectedGroupID : nil
         self.onCreate = onCreate
+        self.onCreatePlainText = onCreatePlainText
         self.onSaveEdit = onSaveEdit
         self.richTextDataProvider = richTextDataProvider
         self.onSaveRichTextEdit = onSaveRichTextEdit
@@ -447,6 +450,7 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
                 textView.string = item.text
                 canSave = false
                 actionButton?.isEnabled = false
+                captureBaselineContent()
                 showValidationError("无法读取富文本文件：\(richTextFileName)")
                 return
             }
@@ -593,7 +597,10 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
     }
 
     private var hasUnsavedChanges: Bool {
-        textView.string != baselinePlainText || currentRTFData() != baselineRTFData
+        guard canSave else {
+            return false
+        }
+        return textView.string != baselinePlainText || currentRTFData() != baselineRTFData
     }
 
     private func updateColorLabels(from text: String) {
@@ -1033,6 +1040,16 @@ final class RichTextEditorController: NSObject, NSTextViewDelegate {
                 return
             }
             guard let savedItem = onSaveEdit?(item.id, normalizedText) else {
+                showValidationError(L("保存失败"))
+                return
+            }
+            lastSavedItemForTesting = savedItem
+            closeAfterSave()
+            return
+        }
+
+        if let onCreatePlainText {
+            guard let savedItem = onCreatePlainText(plainText, selectedGroupID) else {
                 showValidationError(L("保存失败"))
                 return
             }

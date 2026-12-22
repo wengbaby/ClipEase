@@ -55,22 +55,6 @@ struct HistoryWindowSearchUIState {
         isVisible = false
     }
 
-    mutating func setFieldPresentationVisible(_ isVisible: Bool) {
-        if isVisible {
-            isFieldLayoutVisible = true
-        } else {
-            isFieldVisualVisible = false
-        }
-    }
-
-    mutating func finishFieldPresentationShow() {
-        isFieldVisualVisible = true
-    }
-
-    mutating func finishFieldPresentationHide() {
-        isFieldLayoutVisible = false
-    }
-
     mutating func toggleFilterPanel(openTrigger: String, closeTrigger: String) -> Bool {
         let willOpen = !isFilterPanelPresented
         pendingTrigger = willOpen ? openTrigger : closeTrigger

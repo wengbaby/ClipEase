@@ -12,9 +12,16 @@ struct SearchFilterChipIcon: View {
     var body: some View {
         Group {
             if let icon {
-                Image(nsImage: ClipEaseAppIcon.roundedImage(icon, size: NSSize(width: 13, height: 13)))
+                Image(nsImage: icon)
                     .resizable()
+                    .scaledToFit()
                     .frame(width: 13, height: 13)
+                    .clipShape(
+                        RoundedRectangle(
+                            cornerRadius: ClipEaseAppIcon.nativeAppIconCornerRadius(for: NSSize(width: 13, height: 13)),
+                            style: .continuous
+                        )
+                    )
             } else {
                 Image(systemName: systemImage ?? fallbackSystemImage)
                     .font(.system(size: 12, weight: .medium))

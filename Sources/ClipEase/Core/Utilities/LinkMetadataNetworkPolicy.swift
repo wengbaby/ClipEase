@@ -22,28 +22,39 @@ struct LinkMetadataNetworkPolicy: Sendable {
         self.resolver = resolver
     }
 
-    /// DNS preflight is defense in depth. Resolution can change before a
-    /// connection is established, so callers must repeat this check per hop;
-    /// this policy does not eliminate DNS-rebinding TOCTOU.
-    func allows(_ url: URL) async -> Bool {
+    /// 同步校验 URL 协议、凭据段、本地域名及 IP 字面量（不做 DNS 解析）。
+    static func allowsHostOrIPLiteral(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               url.user == nil,
               url.password == nil,
               let rawHost = url.host(percentEncoded: false),
-              let host = Self.normalizedHost(rawHost),
-              !Self.isLocalHostName(host) else {
+              let host = normalizedHost(rawHost),
+              !isLocalHostName(host) else {
             return false
         }
 
-        if let address = Self.parseIPAddress(host) {
-            return Self.isGlobalUnicast(address)
+        if let address = parseIPAddress(host) {
+            return isGlobalUnicast(address)
         }
 
         // A colon denotes an IPv6-looking literal. Never pass a malformed
         // literal to name resolution where platform-specific parsing may vary.
-        guard !host.contains(":") else {
+        return !host.contains(":")
+    }
+
+    /// DNS preflight is defense in depth. Resolution can change before a
+    /// connection is established, so callers must repeat this check per hop;
+    /// this policy does not eliminate DNS-rebinding TOCTOU.
+    func allows(_ url: URL) async -> Bool {
+        guard Self.allowsHostOrIPLiteral(url),
+              let rawHost = url.host(percentEncoded: false),
+              let host = Self.normalizedHost(rawHost) else {
             return false
+        }
+
+        if Self.parseIPAddress(host) != nil {
+            return true
         }
 
         do {

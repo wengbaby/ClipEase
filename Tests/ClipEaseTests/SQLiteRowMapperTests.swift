@@ -62,16 +62,44 @@ import Testing
     #expect(item.ocrTextRegions == [])
 }
 
-@Test func sqliteRowMapperBuildsFoldedSearchTextFromRow() {
-    let row = SQLiteRow(values: [
-        "plain_text": .text("Résumé"),
-        "url": .text("https://example.com"),
-        "link_title": .text("Café"),
-        "link_subtitle": .null
-    ])
+@Test func sqliteRowMapperBuildsFoldedSearchTextAndFiltersUnsafeURLs() {
+    var item = ClipboardItem.link(
+        URL(string: "https://example.com")!,
+        originalText: "Résumé https://example.com",
+        sourceApp: .clipease
+    )
+    item.linkTitle = "Café"
 
-    #expect(SQLiteRowMapper.searchText(from: row).contains("resume"))
-    #expect(SQLiteRowMapper.searchText(from: row).contains("cafe"))
+    let folded = SQLiteRowMapper.searchText(for: item)
+    #expect(folded.contains("resume"))
+    #expect(folded.contains("cafe"))
+
+    let unsafeRow = SQLiteRow(values: [
+        "id": .text(UUID().uuidString),
+        "type": .text("link"),
+        "plain_text": .text("file:///System/Applications/Calculator.app"),
+        "url": .text("file:///System/Applications/Calculator.app"),
+        "link_title": .null,
+        "link_subtitle": .null,
+        "source_app_name": .text("Safari"),
+        "source_bundle_id": .null,
+        "source_icon_name": .text("safari"),
+        "source_icon_file_name": .null,
+        "header_color": .text("#0A84FF"),
+        "created_at": .double(1_700_000_000),
+        "pinned_at": .null,
+        "is_pinned": .int(0),
+        "content_hash": .null
+    ])
+    let mapped = SQLiteRowMapper.makeItem(
+        from: unsafeRow,
+        id: UUID(),
+        assets: [],
+        fileReferences: [],
+        groupInfo: nil,
+        ocrResult: nil
+    )
+    #expect(mapped.url == nil)
 }
 
 @Test func sqliteRowMapperEscapesFTS5QueryTokens() {
@@ -87,6 +115,12 @@ import Testing
 }
 
 @Test func sqliteRowMapperEncodesAndDecodesOCRListsAndRegions() {
+    #expect(SQLiteRowMapper.encodeList([]) == "[]")
+    #expect(SQLiteRowMapper.encodeRegions([]) == "[]")
+    #expect(SQLiteRowMapper.decodeList("") == [])
+    #expect(SQLiteRowMapper.decodeList("[]") == [])
+    #expect(SQLiteRowMapper.decodeRegions("") == [])
+    #expect(SQLiteRowMapper.decodeRegions("[]") == [])
     #expect(SQLiteRowMapper.decodeList(SQLiteRowMapper.encodeList(["one", "two"])) == ["one", "two"])
     #expect(SQLiteRowMapper.decodeRegions(SQLiteRowMapper.encodeRegions([])) == [])
     #expect(SQLiteRowMapper.decodeList("not-json").isEmpty)

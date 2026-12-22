@@ -738,35 +738,15 @@ struct ClipboardPayloadImporter: Sendable {
     }
 
     static func extractPlainText(fromHTMLData data: Data) -> String? {
-        guard let rawHTML = String(data: data, encoding: .utf8), !rawHTML.isEmpty else {
+        guard let rawHTML = decodeHTMLString(from: data), !rawHTML.isEmpty else {
             return nil
         }
         var text = rawHTML
-        text = text.replacingOccurrences(
-            of: #"(?is)<!--.*?-->"#,
-            with: "",
-            options: .regularExpression
-        )
-        text = text.replacingOccurrences(
-            of: #"(?is)<(script|style)\b[^>]*>.*?</\1\s*>"#,
-            with: "",
-            options: .regularExpression
-        )
-        text = text.replacingOccurrences(
-            of: #"(?i)<br\s*/?>"#,
-            with: "\n",
-            options: .regularExpression
-        )
-        text = text.replacingOccurrences(
-            of: #"(?i)</(?:p|div|li|tr|h[1-6]|blockquote|pre|section|article|header|footer|nav|aside)\s*>"#,
-            with: "\n",
-            options: .regularExpression
-        )
-        text = text.replacingOccurrences(
-            of: #"<[^>]+>"#,
-            with: "",
-            options: .regularExpression
-        )
+        text = ClipboardHTMLRegexCache.comment.replacingMatches(in: text, with: "")
+        text = ClipboardHTMLRegexCache.scriptStyle.replacingMatches(in: text, with: "")
+        text = ClipboardHTMLRegexCache.lineBreak.replacingMatches(in: text, with: "\n")
+        text = ClipboardHTMLRegexCache.blockClose.replacingMatches(in: text, with: "\n")
+        text = ClipboardHTMLRegexCache.tag.replacingMatches(in: text, with: "")
         text = decodeHTMLEntities(in: text)
 
         let normalizedLines = text
@@ -781,22 +761,79 @@ struct ClipboardPayloadImporter: Sendable {
         return cleaned.isEmpty ? nil : cleaned
     }
 
-    private static func decodeHTMLEntities(in string: String) -> String {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"&(?:#[xX][0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);"#
-        ) else {
-            return string
+    private static func decodeHTMLString(from data: Data) -> String? {
+        guard !data.isEmpty else {
+            return nil
         }
-        let nsString = string as NSString
-        let matches = regex.matches(in: string, range: NSRange(location: 0, length: nsString.length))
+        if hasUTF16BOM(data), let utf16 = String(data: data, encoding: .utf16) {
+            return utf16
+        }
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8
+        }
+        if let bomlessUTF16 = decodeBOMlessUTF16IfLikely(data) {
+            return bomlessUTF16
+        }
+        let gb18030 = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+        if let gbString = String(data: data, encoding: gb18030) {
+            return gbString
+        }
+        return String(data: data, encoding: .isoLatin1)
+    }
+
+    private static func hasUTF16BOM(_ data: Data) -> Bool {
+        guard data.count >= 2 else {
+            return false
+        }
+        let first = data[data.startIndex]
+        let second = data[data.index(after: data.startIndex)]
+        return (first == 0xFF && second == 0xFE) || (first == 0xFE && second == 0xFF)
+    }
+
+    private static func decodeBOMlessUTF16IfLikely(_ data: Data) -> String? {
+        guard data.count >= 4, data.count.isMultiple(of: 2) else {
+            return nil
+        }
+        let samplePairCount = min(data.count / 2, 128)
+        var oddZeroCount = 0
+        var evenZeroCount = 0
+        var index = data.startIndex
+        for _ in 0..<samplePairCount {
+            let b0 = data[index]
+            let nextIndex = data.index(after: index)
+            let b1 = data[nextIndex]
+            if b0 == 0 && b1 != 0 {
+                evenZeroCount += 1
+            } else if b1 == 0 && b0 != 0 {
+                oddZeroCount += 1
+            }
+            index = data.index(after: nextIndex)
+        }
+        let threshold = max(1, samplePairCount / 4)
+        if oddZeroCount >= threshold && oddZeroCount > evenZeroCount * 2 {
+            return String(data: data, encoding: .utf16LittleEndian)
+        }
+        if evenZeroCount >= threshold && evenZeroCount > oddZeroCount * 2 {
+            return String(data: data, encoding: .utf16BigEndian)
+        }
+        return nil
+    }
+
+    private static func decodeHTMLEntities(in string: String) -> String {
+        let matches = ClipboardHTMLRegexCache.entity.matchRanges(in: string)
         guard !matches.isEmpty else {
             return string
         }
+        let nsString = string as NSString
         let mutable = NSMutableString(string: string)
-        for match in matches.reversed() {
-            let entity = nsString.substring(with: match.range)
+        for range in matches.reversed() {
+            let entity = nsString.substring(with: range)
             if let replacement = decodeSingleHTMLEntity(entity) {
-                mutable.replaceCharacters(in: match.range, with: replacement)
+                mutable.replaceCharacters(in: range, with: replacement)
             }
         }
         return mutable as String
@@ -836,4 +873,41 @@ struct ClipboardPayloadImporter: Sendable {
             documentAttributes: nil
         )
     }
+}
+
+private final class ClipboardHTMLRegexBox: @unchecked Sendable {
+    private let regex: NSRegularExpression?
+
+    init(pattern: String) {
+        self.regex = try? NSRegularExpression(pattern: pattern, options: [])
+    }
+
+    func replacingMatches(in text: String, with template: String) -> String {
+        guard let regex else {
+            return text
+        }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+    }
+
+    func matchRanges(in text: String) -> [NSRange] {
+        guard let regex else {
+            return []
+        }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.matches(in: text, options: [], range: range).map(\.range)
+    }
+}
+
+private enum ClipboardHTMLRegexCache {
+    static let comment = ClipboardHTMLRegexBox(pattern: #"(?is)<!--.*?-->"#)
+    static let scriptStyle = ClipboardHTMLRegexBox(pattern: #"(?is)<(script|style)\b[^>]*>.*?</\1\s*>"#)
+    static let lineBreak = ClipboardHTMLRegexBox(pattern: #"(?i)<br\s*/?>"#)
+    static let blockClose = ClipboardHTMLRegexBox(
+        pattern: #"(?i)</(?:p|div|li|tr|h[1-6]|blockquote|pre|section|article|header|footer|nav|aside)\s*>"#
+    )
+    static let tag = ClipboardHTMLRegexBox(pattern: #"<[^>]+>"#)
+    static let entity = ClipboardHTMLRegexBox(
+        pattern: #"&(?:#[xX][0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);"#
+    )
 }

@@ -71,8 +71,9 @@ import Testing
     #expect(GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://github.com/wengbaby/ClipEase/releases/tag/v2.5.0")!))
     #expect(GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://objects.githubusercontent.com/assets/ClipEase.dmg")!))
     #expect(GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://release-assets.githubusercontent.com/github-production-release-asset/1")!))
-    #expect(GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://sub.github.com/path")!))
 
+    #expect(!GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://github.com/other/repo/releases/tag/v2.5.0")!))
+    #expect(!GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://sub.github.com/path")!))
     #expect(!GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "http://github.com/wengbaby/ClipEase/releases/tag/v2.5.0")!))
     #expect(!GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://evil-github.com/wengbaby/ClipEase/releases/tag/v2.5.0")!))
     #expect(!GitHubReleaseUpdateChecker.isAllowedUpdateURL(URL(string: "https://github.com.evil.test/wengbaby/ClipEase/releases/tag/v2.5.0")!))

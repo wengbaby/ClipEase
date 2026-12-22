@@ -94,7 +94,7 @@ extension HistoryWindowView {
     func openLink(_ id: ClipboardItem.ID?) {
         guard let item = displayedSourceItem(with: id),
               item.type == .link,
-              let url = item.url else {
+              let url = URLParser.safeExternalHTTPURL(from: item.url) else {
             showStatus(L("无法打开链接"))
             return
         }
@@ -261,6 +261,7 @@ extension HistoryWindowView {
         }
 
         let nextID = nextSelectionID(afterDeleting: id)
+        emitRailMutation(.discreteDelete([id]))
         if store.item(with: id) != nil {
             suppressNextListMembershipReset = true
         }
@@ -293,6 +294,9 @@ extension HistoryWindowView {
             adjacentSelectionID = nil
         }
 
+        if case .group = groupUIState.selectedGroup, let id {
+            emitRailMutation(.discreteDelete([id]))
+        }
         store.removeItemFromGroup(id)
         applyItemGroupMutationFromStore(id)
         if selectedItemID == id,
@@ -313,6 +317,13 @@ extension HistoryWindowView {
             return
         }
 
+        if let id {
+            if groupUIState.selectedGroup == .pinned && item.isPinned {
+                emitRailMutation(.discreteDelete([id]))
+            } else {
+                emitRailMutation(.discreteReorder([id]))
+            }
+        }
         store.togglePinned(for: id)
         showStatus(item.isPinned ? L("已取消置顶") : L("已置顶"))
     }

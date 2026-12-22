@@ -419,7 +419,20 @@ struct SettingsView: View {
                     value: $appearanceSettings.windowEffectOpacity
                 )
 
-                Toggle(L("动态玻璃效果"), isOn: $appearanceSettings.glassMotionEnabled)
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker(L("动效风格"), selection: $appearanceSettings.motionStyle) {
+                        ForEach(AppearanceMotionStyle.allCases) { style in
+                            Text(style.title).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                        Text(L("系统已开启“减少动态效果”，当前自动使用极简淡入。"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
 
                 Text(L("卡片样式"))
                     .font(.system(size: 12, weight: .semibold))
@@ -1772,15 +1785,17 @@ struct SettingsView: View {
         Task {
             let result = await Task.detached(priority: .utility) {
                 Result {
-                    try HistoryExportService.importItems(from: url)
+                    try HistoryExportService.importSnapshot(from: url)
                 }
             }.value
 
             await MainActor.run {
                 isHistoryTransferInProgress = false
                 switch result {
-                case .success(let importedItems):
-                    let importedCount = store.importItems(importedItems)
+                case .success(let snapshot):
+                    let importedCount = snapshot.groups.isEmpty
+                        ? store.importItems(snapshot.items)
+                        : store.importBackupItems(snapshot.items, groups: snapshot.groups)
                     historyDataViewModel.refreshStorageUsage()
                     showStatus(importedCount > 0 ? L("已导入 \(importedCount) 条历史") : L("没有可导入的新历史"))
                 case .failure(let error):
@@ -1855,15 +1870,15 @@ struct SettingsView: View {
         Task {
             let result = await Task.detached(priority: .utility) {
                 Result {
-                    try HistoryExportService.importBackup(from: url)
+                    try HistoryExportService.prepareBackupImport(from: url)
                 }
             }.value
 
             await MainActor.run {
                 isHistoryTransferInProgress = false
                 switch result {
-                case .success(let importResult):
-                    importBackupResult(importResult)
+                case .success(let stagedImport):
+                    importBackupResult(stagedImport)
                 case .failure(let error):
                     showOperationError(L("备份包导入失败"), error: error)
                 }
@@ -1871,7 +1886,8 @@ struct SettingsView: View {
         }
     }
 
-    private func importBackupResult(_ importResult: BackupImportResult) {
+    private func importBackupResult(_ stagedImport: StagedBackupImport) {
+        let importResult = stagedImport.result
         let duplicateCount = store.duplicateCount(for: importResult.items)
         if let prompt = SettingsHistoryDataActionCoordinator.backupImportDuplicatePrompt(duplicateCount: duplicateCount) {
             let alert = NSAlert()
@@ -1882,9 +1898,18 @@ struct SettingsView: View {
             alert.addButton(withTitle: prompt.cancelTitle)
 
             guard alert.runModal() == .alertFirstButtonReturn else {
+                stagedImport.discard()
                 showStatus(L("已取消导入备份包"))
                 return
             }
+        }
+
+        do {
+            try stagedImport.commitAttachments()
+        } catch {
+            stagedImport.discard()
+            showOperationError(L("备份包导入失败"), error: error)
+            return
         }
 
         let importedCount = store.importBackupItems(importResult.items, groups: importResult.groups)

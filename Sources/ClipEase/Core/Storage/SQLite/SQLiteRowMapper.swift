@@ -35,11 +35,17 @@ enum SQLiteRowMapper {
         let imageAsset = assets.first { $0.type == "image" }
         let richTextAsset = assets.first { $0.type == "rich_text" }
 
+        let resolvedType = ClipboardItemType(rawValue: row.requiredText("type")) ?? .text
+        let rawURLString = row.optionalText("url")
+        let safeURL: URL? = resolvedType == .link
+            ? URLParser.safeExternalHTTPURL(from: rawURLString)
+            : URLParser.safeExternalHTTPURL(from: rawURLString)
+
         return ClipboardItem(
             id: id,
-            type: ClipboardItemType(rawValue: row.requiredText("type")) ?? .text,
+            type: resolvedType,
             text: row.requiredText("plain_text"),
-            url: row.optionalText("url").flatMap(URL.init(string:)),
+            url: safeURL,
             linkTitle: row.optionalText("link_title"),
             linkSubtitle: row.optionalText("link_subtitle"),
             imageFileName: imageAsset?.fileName,
@@ -70,18 +76,6 @@ enum SQLiteRowMapper {
 
     static func searchText(for item: ClipboardItem) -> String {
         item.cardSearchText
-    }
-
-    static func searchText(from row: SQLiteRow) -> String {
-        [
-            row.requiredText("plain_text"),
-            row.optionalText("url"),
-            row.optionalText("link_title"),
-            row.optionalText("link_subtitle")
-        ]
-        .compactMap { $0 }
-        .joined(separator: " ")
-        .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     }
 
     static func escapedFTS5Query(_ query: String) -> String {
@@ -217,11 +211,15 @@ enum SQLiteRowMapper {
     }
 
     static func encodeList(_ values: [String]) -> String {
-        (try? String(data: JSONEncoder().encode(values), encoding: .utf8)) ?? "[]"
+        guard !values.isEmpty else {
+            return "[]"
+        }
+        return (try? String(data: JSONEncoder().encode(values), encoding: .utf8)) ?? "[]"
     }
 
     static func decodeList(_ text: String) -> [String] {
-        guard let data = text.data(using: .utf8),
+        guard !text.isEmpty, text != "[]",
+              let data = text.data(using: .utf8),
               let values = try? JSONDecoder().decode([String].self, from: data) else {
             return []
         }
@@ -230,11 +228,15 @@ enum SQLiteRowMapper {
     }
 
     static func encodeRegions(_ regions: [ClipboardOCRTextRegion]) -> String {
-        (try? String(data: JSONEncoder().encode(regions), encoding: .utf8)) ?? "[]"
+        guard !regions.isEmpty else {
+            return "[]"
+        }
+        return (try? String(data: JSONEncoder().encode(regions), encoding: .utf8)) ?? "[]"
     }
 
     static func decodeRegions(_ text: String) -> [ClipboardOCRTextRegion] {
-        guard let data = text.data(using: .utf8),
+        guard !text.isEmpty, text != "[]",
+              let data = text.data(using: .utf8),
               let regions = try? JSONDecoder().decode([ClipboardOCRTextRegion].self, from: data) else {
             return []
         }

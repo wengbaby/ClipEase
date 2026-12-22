@@ -70,7 +70,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func startCountdownTimerIfNeeded() {
         countdownTimer?.invalidate()
-        guard recordingController.isPaused else {
+        guard recordingController.isPaused,
+              recordingController.pauseEndsAt != nil else {
             countdownTimer = nil
             return
         }

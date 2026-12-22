@@ -995,6 +995,62 @@ import Testing
     #expect(try SQLiteSearchIndexDAO.searchItemIDs(ClipboardSearchQuery(text: "zfb", limit: 10), in: database).isEmpty)
 }
 
+@Test func sqliteSearchIndexDAOHandlesDirtyUUIDFastPathPunctuationMixedSearchAndBatchedDelete() throws {
+    let fixture = try SQLiteSearchIndexDAOFixture.make()
+    defer { fixture.remove() }
+
+    let database = try SQLiteDatabase(url: fixture.databaseURL)
+    defer { database.close() }
+    try fixture.store.initialize()
+
+    let validItem = ClipboardItem.debugText(
+        "支付宝 --- 账单",
+        createdAt: Date(timeIntervalSince1970: 200),
+        sourceApp: .clipease
+    )
+    try SQLiteItemDAO.insert(validItem, in: database)
+    try SQLiteSearchIndexDAO.insert(validItem, in: database)
+    // 注入一条非法 UUID 脏行，验证 ensureReady 不会永久退化或重复写 pinyin_fts
+    try database.execute(
+        """
+        INSERT INTO clipboard_items (
+            id, type, plain_text, source_app_name, source_icon_name, header_color,
+            created_at, updated_at, is_pinned, is_deleted
+        ) VALUES ('not-a-valid-uuid', 'text', 'dirty', 'App', 'doc', '#0A84FF', 100, 100, 0, 0)
+        """
+    )
+
+    try SQLiteSearchIndexDAO.ensureReady(in: database)
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_fts") == 1)
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_meta") == 1)
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_fts") == 1)
+
+    // 二次调用应直接走快路径且不产生重复行
+    try SQLiteSearchIndexDAO.ensureReady(in: database)
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_fts") == 1)
+
+    // 纯标点与拼音混搜不抛 FTS5 语法错误且能命中
+    let mixedHits = try SQLiteSearchIndexDAO.searchItemIDs(
+        ClipboardSearchQuery(text: "zfb ---", limit: 10),
+        in: database
+    )
+    #expect(mixedHits == [validItem.id])
+
+    // ≥3 字符查询计划通过 UNION 使用索引查找 clipboard_items 主键
+    let plan = try SQLiteSearchIndexDAO.explainQueryPlan(
+        ClipboardSearchQuery(text: "zhifubao", limit: 10),
+        after: nil,
+        in: database
+    )
+    #expect(plan.contains { $0.localizedCaseInsensitiveContains("clipboard_items_pinyin_fts") }, "\(plan)")
+
+    // 验证 DAO 内部 delete 分批支持超过单批 400 的大集合
+    let largeIDs = Set((0..<900).map { _ in UUID() } + [validItem.id])
+    try SQLiteSearchIndexDAO.delete(with: largeIDs, in: database)
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_fts") == 0)
+    #expect(try database.queryInt("SELECT COUNT(*) FROM clipboard_items_pinyin_fts") == 0)
+}
+
 private struct SQLiteSearchIndexDAOFixture {
     let directory: URL
     let databaseURL: URL
